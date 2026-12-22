@@ -28,6 +28,28 @@ CAPACITY_CONVERSION = {
     'kw':     Decimal('1'),
 }
 
+# Other spellings of the same three units. The import template's dropdown
+# says "BTU/hr" (as the web form shows it), which lowercases to "btu/hr", not
+# the web form's value "btu_hr". Unknown units used to fall back to a factor
+# of 1, so 12,000 BTU/hr was saved as 12,000 kW per unit instead of 3.5 kW.
+_CAPACITY_UNIT_ALIASES = {
+    'kw': 'kw', 'kilowatt': 'kw',
+    'ton': 'ton', 'tons': 'ton', 'tr': 'ton', 'rt': 'ton',
+    'btu_hr': 'btu_hr', 'btu/hr': 'btu_hr', 'btu/h': 'btu_hr', 'btuh': 'btu_hr',
+    'btu': 'btu_hr', 'btu hr': 'btu_hr',
+}
+
+
+def normalize_capacity_unit(raw):
+    """'BTU/hr', 'TR', 'kW' ... -> a CAPACITY_CONVERSION key, or None if unknown.
+
+    Blank means kW, the form's default.
+    """
+    key = " ".join(str(raw or "").strip().lower().split())
+    if not key:
+        return 'kw'
+    return _CAPACITY_UNIT_ALIASES.get(key)
+
 
 class CoolingSystemChillerForm(forms.ModelForm):
     """
@@ -59,6 +81,9 @@ class CoolingSystemChillerForm(forms.ModelForm):
             'number_of_stars',
             'total_energy_consumption_kwh_per_year',
             'baseline_refrigerant_emission_factor',
+            # Shown on the web form for chillers but missing here, so the
+            # choice was dropped on save. Added 22.12.2026.
+            'energy_boundary',
         ]
 
     def __init__(self, data=None, *args, **kwargs):
@@ -230,16 +255,30 @@ class CoolingSystemAirConditionerForm(forms.ModelForm):
 
             # Convert cooling capacity to kW if provided with a unit
             raw_capacity = data.get('cooling_capacity_per_unit')
-            capacity_unit = data.get('cooling_capacity_unit', 'kw').lower()
-            if raw_capacity:
+            raw_unit = data.get('cooling_capacity_unit', 'kw')
+            capacity_unit = normalize_capacity_unit(raw_unit)
+            if raw_capacity and capacity_unit is None:
+                # Refused in clean() rather than guessed as kW.
+                self._bad_capacity_unit = raw_unit
+            elif raw_capacity:
                 try:
                     value = Decimal(str(raw_capacity))
-                    factor = CAPACITY_CONVERSION.get(capacity_unit, Decimal('1'))
+                    factor = CAPACITY_CONVERSION[capacity_unit]
                     data['cooling_capacity_per_unit_kw'] = str((value * factor).quantize(Decimal('0.001')))
                 except InvalidOperation:
                     pass  # validation will catch the bad value
 
         super().__init__(data=data, *args, **kwargs)
+
+    _bad_capacity_unit = None
+
+    def clean(self):
+        cleaned = super().clean()
+        if self._bad_capacity_unit is not None:
+            self.add_error('cooling_capacity_per_unit_kw', _(
+                "'%(unit)s' is not a cooling capacity unit BEAT knows. Use kW, Ton or BTU/hr."
+            ) % {'unit': self._bad_capacity_unit})
+        return cleaned
 
     def clean_eer_iseer_cop(self):
         value = self.cleaned_data.get('eer_iseer_cop')

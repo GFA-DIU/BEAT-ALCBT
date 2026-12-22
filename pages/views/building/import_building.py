@@ -11,7 +11,7 @@ from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 from django.shortcuts import render
-from django.templatetags.static import static
+from django.urls import reverse
 from django.views.decorators.http import require_http_methods
 
 from accounts.models import CustomCity, CustomRegion
@@ -38,6 +38,7 @@ from pages.models.building_operation.lighting import (
 from pages.models.building_operation import HotWaterSystem, HotWaterSystemType, FuelType
 from pages.forms.cooling_system_form import (
     CAPACITY_CONVERSION,
+    normalize_capacity_unit,
     CoolingSystemAirConditionerForm,
     CoolingSystemChillerForm,
 )
@@ -254,10 +255,15 @@ def _fuzzy_epd_pick(name, candidates):
 
 
 def _resolve_region(name, country):
-    """Look up CustomRegion by name within a country. Returns (region, error_string)."""
+    """Look up CustomRegion by name within a country. Returns (region, error_string).
+
+    Required, as on the web form (Region or State *). It used to be optional
+    here only, so an imported building could have no region while one entered
+    by hand could not, and the city was then matched across the whole country.
+    """
     name = _str(name)
     if not name:
-        return None, None  # optional field
+        return None, "Region or State is required."
 
     region = CustomRegion.objects.filter(
         name__iexact=name, country=country
@@ -282,26 +288,31 @@ def _resolve_region(name, country):
     return None, f"Region '{name}' was not found for country '{country.name}'."
 
 
-def _resolve_city(name, country):
-    """Look up CustomCity by name within a country. Returns (city, error_string)."""
+def _resolve_city(name, country, region=None):
+    """Look up CustomCity by name within a region (or country). Returns (city, error_string).
+
+    Matched within the region when one is given, as the web form does (its
+    city list follows the region). 54 city names occur twice in one ALCBT
+    country, and a country-wide match took whichever came first.
+    """
     name = _str(name)
     if not name:
         return None, "City is required."
 
-    city = CustomCity.objects.filter(
-        name__iexact=name, country=country
-    ).first()
+    pool = CustomCity.objects.filter(country=country)
+    if region is not None:
+        pool = pool.filter(region=region)
+
+    city = pool.filter(name__iexact=name).first()
     if city:
         return city, None
 
     # Fuzzy fallback — tolerate small typos in the source template
     # (e.g. "Pnomh Penh" -> "Phnom Penh").
-    names = list(
-        CustomCity.objects.filter(country=country).values_list("name", flat=True)
-    )
+    names = list(pool.values_list("name", flat=True))
     best, score = _fuzzy_pick(name, names)
     if best:
-        city = CustomCity.objects.filter(name__iexact=best, country=country).first()
+        city = pool.filter(name__iexact=best).first()
         if city:
             logger.warning(
                 "Import fuzzy-matched city %r -> %r (score %.2f, country %s)",
@@ -309,33 +320,52 @@ def _resolve_city(name, country):
             )
             return city, None
 
-    return None, f"City '{name}' was not found for country '{country.name}'."
+    where = f"region '{region.name}'" if region is not None else f"country '{country.name}'"
+    return None, f"City '{name}' was not found in {where}."
 
 
-def _resolve_building_type(combined_name):
+def building_type_choices(country):
+    """CategorySubcategory rows the web form offers for this country.
+
+    Same rule as add_building_steps._get_building_categories_for_country: a
+    country with its own building types (India has 26) gets only those;
+    every other country gets the shared list (country is null).
     """
-    Parse a string like "Homes - middle income" or "Homes – middle income"
-    into (BuildingCategory, BuildingSubcategory) and look up CategorySubcategory.
+    qs = CategorySubcategory.objects.select_related("category", "subcategory")
+    if country is not None and qs.filter(country=country).exists():
+        return qs.filter(country=country)
+    return qs.filter(country__isnull=True)
+
+
+def _resolve_building_type(combined_name, subtype_name=None, country=None):
+    """
+    Find the CategorySubcategory for a building type and sub-type.
+
+    The template has two columns, 'Building type' and 'Building sub-type', as
+    the web form has two dropdowns. Files from the older template carry one
+    combined column such as "Homes - middle income"; that is still split here.
+    Only the combinations the web form offers for the building's country are
+    accepted, so an Indian building cannot get a type India does not use.
     Returns (category_subcat, error_string).
     """
     combined_name = _str(combined_name)
+    subtype_name = _str(subtype_name)
     if not combined_name:
         return None, "Building type is required."
 
-    # Split on em-dash, en-dash, or hyphen surrounded by spaces
-    for sep in [" – ", " — ", " - "]:
-        if sep in combined_name:
-            parts = combined_name.split(sep, 1)
-            break
+    if subtype_name:
+        parts = [combined_name, subtype_name]
     else:
-        # Try a plain hyphen split as last resort
-        parts = combined_name.split("-", 1)
+        # Older template: one column. Split on a spaced dash first.
+        for sep in [" – ", " — ", " - "]:
+            if sep in combined_name:
+                parts = combined_name.split(sep, 1)
+                break
+        else:
+            parts = combined_name.split("-", 1)
 
     if len(parts) != 2:
-        return None, (
-            f"Building type '{combined_name}' must be in the format "
-            f"'<Building type> - <Apartment type>'."
-        )
+        return None, "Building sub-type is required."
 
     cat_name = parts[0].strip()
     subcat_name = parts[1].strip()
@@ -365,16 +395,49 @@ def _resolve_building_type(combined_name):
     if not subcategory:
         return None, f"Apartment type '{subcat_name}' was not found."
 
-    cat_subcat = CategorySubcategory.objects.filter(
-        category=category, subcategory=subcategory
-    ).first()
+    allowed = building_type_choices(country) if country is not None else CategorySubcategory.objects.all()
+    cat_subcat = allowed.filter(category=category, subcategory=subcategory).first()
     if not cat_subcat:
+        where = f" for {country.name}" if country is not None else ""
         return None, (
-            f"The combination '{cat_name} - {subcat_name}' is not a valid "
-            f"building type. Check the List sheet in the template for valid options."
+            f"'{cat_name}' with sub-type '{subcat_name}' is not a building type "
+            f"BEAT offers{where}. Pick both from the dropdowns in the template."
         )
 
     return cat_subcat, None
+
+
+# The web form's two seismic lists (building-details.html): India uses the
+# IS 1893 zones, the other ALCBT countries the PSHA risk levels that
+# pages/geo_lookup.py also produces from coordinates.
+SEISMIC_ZONES_INDIA = ["Zone II", "Zone III", "Zone IV", "Zone V"]
+SEISMIC_ZONES_OTHER = ["Low", "Moderate", "High", "Very High"]
+
+
+def seismic_zone_choices(country):
+    return SEISMIC_ZONES_INDIA if country is not None and country.code2 == "IN" else SEISMIC_ZONES_OTHER
+
+
+def _resolve_seismic_zone(value, country):
+    """Optional. Returns (value as the web form stores it, error_string).
+
+    Case, underscores and a missing "Zone" are tolerated ("zone_iii", "III"),
+    because some stored values look like that. Anything else is refused with
+    the country's list rather than saved as typed.
+    """
+    raw = _str(value)
+    if not raw:
+        return None, None
+    choices = seismic_zone_choices(country)
+    key = re.sub(r"[\s_]+", " ", raw).strip().lower()
+    for choice in choices:
+        c = choice.lower()
+        if key == c or key == c.replace("zone ", ""):
+            return choice, None
+    return None, (
+        f"Seismic zone '{raw}' is not one of the choices for "
+        f"{country.name if country is not None else 'this country'}: {', '.join(choices)}."
+    )
 
 
 def _resolve_climate(value):
@@ -621,6 +684,12 @@ def import_operational_schedule(request):
 COOLING_TAB_MAP = {
     'window ac':       ('air_conditioner', 'window',      None,          None),
     'split ac':        ('air_conditioner', 'split',       None,          None),
+    # A cassette is the ceiling-recessed indoor unit of a split system, so it
+    # takes the split layout and its refrigerant charge counts as leakage. The
+    # template used to offer cassettes only as a VENTILATION type, which has no
+    # refrigerant fields: 106 records in 64 live buildings came in that way and
+    # count no leakage at all (Africus review, 11.11.2026, item 2.1.1).
+    'cassette ac':     ('air_conditioner', 'cassette',    None,          None),
     'vrf':             ('air_conditioner', 'vrv',         None,          None),
     'packagedductab':  ('air_conditioner', 'packaged',    None,          'from_column'),
     'water cooled':    ('chiller',         None,          'water_cooled', None),
@@ -650,9 +719,36 @@ COOLING_TAB_MAP = {
 _TABS_WITH_LEADING_COLUMN = {'vrf', 'water cooled', 'air cooled'}
 
 
+def _has_leading_type_column(sheet_key, header=None, row=None):
+    """Does this VRF / chiller row still carry the "Type of cooling system" column?
+
+    The template generated from 22.12.2026 drops that column, so all six AC and
+    chiller sheets start with the year of installation (Africus item 2.2.1).
+    Files people saved from the older template still have it. Both must import.
+
+    The header says which layout a sheet is, when the caller sends it - the
+    import dialog does. The admin API and older callers send rows only; for
+    them the first cell decides: a year of installation is a four-digit
+    number, and the old leading column is text ("VRF", "Water-cooled chiller")
+    or blank. Blank is read as the old layout, which is what every caller
+    assumed before this function existed.
+    """
+    if sheet_key not in _TABS_WITH_LEADING_COLUMN:
+        return False
+    if header:
+        first = str(header[0] or '').strip().lower()
+        return first.startswith('type of cooling')
+    first_cell = str((row or [None])[0] or '').strip()
+    try:
+        return not (1900 <= int(float(first_cell)) <= 2100)
+    except (ValueError, TypeError):
+        return True
+
+
 # Packaged sub-type label → model value
 PACKAGED_SUBTYPE_MAP = {
     'rooftop':        'rooftop',
+    'rooftop unit':   'rooftop',   # the web form's label
     'floor standing': 'floor_standing',
     'floor-standing': 'floor_standing',
     'ductable':       'ductable',
@@ -663,6 +759,114 @@ PACKAGED_SUBTYPE_MAP = {
     # unknown value falls through unchanged either way and the row is
     # rejected, but listing it implied the Packaged tab accepted cassettes.
 }
+
+# --- Dropdown values -> stored codes -------------------------------------------
+# The template's dropdowns show what the web form shows (its labels), so the
+# import must accept those as well as the stored codes. Built from the model
+# choices, so a refrigerant or metric added there is accepted here too.
+
+def _choice_lookup(choices):
+    out = {}
+    for code, label in choices:
+        for key in (code, str(label)):
+            out[" ".join(str(key).strip().lower().split())] = code
+    return out
+
+
+def _refrigerant_code(raw):
+    """'R-290 (Propane)', 'r-410a', 'R410A' -> 'R-290', 'R-410A' ...
+
+    An unknown name is passed through unchanged so the form refuses it by name.
+    """
+    from pages.models.building_operation.chilling import RefrigerantType
+    raw = _str(raw)
+    if not raw:
+        return raw
+    table = _choice_lookup(RefrigerantType.choices)
+    key = " ".join(raw.lower().split())
+    if key in table:
+        return table[key]
+    # "R410A" without the dash, as nameplates often print it.
+    compact = {k.replace("-", "").replace(" ", ""): v for k, v in table.items()}
+    return compact.get(key.replace("-", "").replace(" ", ""), raw)
+
+
+def _energy_boundary(raw):
+    """'What this electricity figure covers': label or code -> code.
+
+    Blank is 'unknown', the web form's default ("Not specified"). Anything
+    else unrecognised is passed through so the form refuses it.
+    """
+    from pages.models.building_operation.energy_boundary import EnergyBoundary
+    raw = _str(raw)
+    if not raw:
+        return EnergyBoundary.UNKNOWN
+    table = _choice_lookup(EnergyBoundary.choices)
+    # The web label reads "Not specified — fans are added separately"; the
+    # template's dropdown uses a plain hyphen.
+    table.update({"not specified - linked fans are added separately": EnergyBoundary.UNKNOWN,
+                  "not specified": EnergyBoundary.UNKNOWN})
+    return table.get(" ".join(raw.lower().split()), raw)
+
+
+# What the web dialogs star as required but the Django forms do not enforce.
+# A row the web form would not save without these used to import with no
+# energy figure, which reads as a system that uses nothing. Checked on import
+# only: the web form already refuses them in the browser.
+WEB_REQUIRED = {
+    'air_conditioner': [
+        ('cooling_capacity_per_unit', 'Cooling capacity per unit'),
+        ('hours_per_day', 'Annual operating schedule (Hours/Day)'),
+        ('days_per_week', 'Annual operating schedule (Days/Week)'),
+        ('weeks_per_year', 'Annual operating schedule (Weeks/Year)'),
+        ('eer_iseer_cop', 'EER/ISEER/COP'),
+    ],
+    'chiller': [
+        ('annual_operating_hours_per_day', 'Annual operating schedule (Hours/Day)'),
+        ('annual_operating_days_per_week', 'Annual operating schedule (Days/Week)'),
+        ('annual_operating_weeks_per_year', 'Annual operating schedule (Weeks/Year)'),
+        ('baseline_cooling_efficiency', 'Baseline cooling efficiency (kW/RT)'),
+    ],
+    'ventilation': [
+        ('operating_hours_per_day', 'Annual operating schedule (Hours/Day)'),
+        ('operating_days_per_week', 'Annual operating schedule (Days/Week)'),
+        ('operating_weeks_per_year', 'Annual operating schedule (Weeks/Year)'),
+    ],
+}
+
+
+def web_required_errors(kind, row_data):
+    """{field: [message]} for each web-required value missing from the row."""
+    wanted = list(WEB_REQUIRED.get(kind, []))
+    if kind == 'ventilation':
+        if row_data.get('ventilation_type') in VENT_HAS_VSD_DCV:
+            # AHU / DOAS: the power comes from airflow x efficiency.
+            wanted += [('baseline_efficiency', 'Baseline efficiency (W/CMH)'),
+                       ('airflow_rate', 'Air flow rate')]
+        else:
+            wanted += [('power_input', 'Power input per unit (W)')]
+    errors = {key: [f"{label} is required, as on the web form."]
+              for key, label in wanted
+              if not _str(row_data.get(key))}
+    if kind == 'lighting' and str(row_data.get('lighting_bulb_type', '')).startswith('FLUORESCENT') \
+            and not _str(row_data.get('tubes_per_fixture')):
+        # Required on the web form. Blank used to be counted as one tube.
+        errors['tubes_per_fixture'] = [
+            "Number of tubes per fixture is required, as on the web form."]
+    if kind == 'hot_water':
+        fuel_error = row_data.pop('_fuel_error', None)
+        if fuel_error:
+            errors['fuel_type'] = [fuel_error]
+        if not _str(row_data.get('power_input')):
+            # Starred for all three types on the web form, and the energy is
+            # worked out from it: without it the system would read zero.
+            errors['power_input'] = [
+                "Hot water system power input is required, as on the web form."]
+        # A boiler's total fuel consumption is starred on the web form but is
+        # not used in any calculation (display only), so a row without it is
+        # not refused: older files leave it blank and still import.
+    return errors
+
 
 # Column index definitions per tab type (0-based, after stripping None columns)
 # These match the exact header order read from the Excel file.
@@ -719,9 +923,10 @@ def _capacity_to_kw(value_str, unit_str):
         val = Decimal(str(value_str))
     except (InvalidOperation, TypeError):
         return Decimal('0')
-    unit = (unit_str or 'kw').strip().lower()
-    factor = CAPACITY_CONVERSION.get(unit, Decimal('1'))
-    return val * factor
+    unit = normalize_capacity_unit(unit_str)
+    if unit is None:
+        return Decimal('0')   # the form refuses the unit by name
+    return val * CAPACITY_CONVERSION[unit]
 
 
 def _calc_ac_energy(row_data):
@@ -812,7 +1017,7 @@ def _calc_chiller_energy(row_data):
     return str(round(Decimal(str(energy)), 3))
 
 
-def _parse_cooling_rows(sheet_key, raw_rows):
+def _parse_cooling_rows(sheet_key, raw_rows, header=None):
     """
     Parse all data rows from a cooling system Excel tab.
     Returns list of dicts ready to pass to the relevant form.
@@ -833,9 +1038,19 @@ def _parse_cooling_rows(sheet_key, raw_rows):
     cooling_system_type, ac_type, chiller_type, packaged_subtype_flag = entry
     results = []
 
-    col_offset = 1 if sheet_key in _TABS_WITH_LEADING_COLUMN else 0
+    # The packaged sheet had an unread column at 13 ("Total annual energy
+    # consumption (kWh/yr)"). The template from 22.12.2026 drops it; a file
+    # without it gets a blank put back so both layouts read the same below.
+    # Without a header (the admin API) the old layout is assumed, as before.
+    pad_packaged = (sheet_key == 'packagedductab' and bool(header) and not str(
+        (list(header) + [None] * 14)[13] or '').strip().lower().startswith(
+            'total annual energy consumption (kwh/yr)'))
 
     for row in raw_rows:
+        if pad_packaged:
+            row = list(row[:13]) + [None] + list(row[13:])
+        col_offset = 1 if _has_leading_type_column(sheet_key, header, row) else 0
+
         def cell(idx, default='', _off=col_offset):
             idx = idx + _off
             val = row[idx] if idx < len(row) else None
@@ -857,10 +1072,12 @@ def _parse_cooling_rows(sheet_key, raw_rows):
                     'ac_type':                'packaged',
                     'packaged_subtype':       subtype,
                     'year_of_installation':   year,
-                    'type_of_refrigerants':   cell(2),
+                    'type_of_refrigerants':   _refrigerant_code(cell(2)),
                     'refrigerant_quantity':   cell(3),
                     'cooling_capacity_per_unit': cell(4),
-                    'cooling_capacity_unit':  cell(5).lower() or 'kw',
+                    'cooling_capacity_unit':  normalize_capacity_unit(cell(5)) or cell(5),
+                    # Appended 22.12.2026, after the metric at 17.
+                    'energy_boundary':        _energy_boundary(cell(18)),
                     'number_of_units':        cell(6),
                     'baseline_leakage_factor': leakage,
                     'hours_per_day':          cell(8),
@@ -886,10 +1103,12 @@ def _parse_cooling_rows(sheet_key, raw_rows):
                     'cooling_system_type':   'air_conditioner',
                     'ac_type':               ac_type,
                     'year_of_installation':  year,
-                    'type_of_refrigerants':  cell(1),
+                    'type_of_refrigerants':  _refrigerant_code(cell(1)),
                     'refrigerant_quantity':  cell(2),
                     'cooling_capacity_per_unit': cell(3),
-                    'cooling_capacity_unit': cell(4).lower() or 'kw',
+                    'cooling_capacity_unit': normalize_capacity_unit(cell(4)) or cell(4),
+                    # Appended 22.12.2026, after the metric at 15.
+                    'energy_boundary':       _energy_boundary(cell(16)),
                     'number_of_units':       cell(5),
                     'baseline_leakage_factor': leakage,
                     'hours_per_day':         cell(7),
@@ -919,7 +1138,7 @@ def _parse_cooling_rows(sheet_key, raw_rows):
                     'cooling_system_type':                              'chiller',
                     'chiller_system':                                   'water_cooled',
                     'year_of_installation':                             year,
-                    'type_of_refrigerants':                             cell(1),
+                    'type_of_refrigerants':                             _refrigerant_code(cell(1)),
                     'refrigerant_quantity':                             cell(2),
                     'total_cooling_load':                               cell(3),
                     'number_of_chillers':                               cell(4),
@@ -936,13 +1155,15 @@ def _parse_cooling_rows(sheet_key, raw_rows):
                     'cop':                                              cell(15),
                     'energy_efficiency_label':                          cell(16),
                     'number_of_stars':                                  cell(17),
+                    # 18 is the calculated energy; appended 22.12.2026.
+                    'energy_boundary':                                  _energy_boundary(cell(19)),
                 }
             else:  # air_cooled
                 row_data = {
                     'cooling_system_type':                              'chiller',
                     'chiller_system':                                   'air_cooled',
                     'year_of_installation':                             year,
-                    'type_of_refrigerants':                             cell(1),
+                    'type_of_refrigerants':                             _refrigerant_code(cell(1)),
                     'refrigerant_quantity':                             cell(2),
                     'total_cooling_load':                               cell(3),
                     'number_of_chillers':                               cell(4),
@@ -958,6 +1179,8 @@ def _parse_cooling_rows(sheet_key, raw_rows):
                     'cop':                                              cell(14),
                     'energy_efficiency_label':                          cell(15),
                     'number_of_stars':                                  cell(16),
+                    # 17 is the calculated energy; appended 22.12.2026.
+                    'energy_boundary':                                  _energy_boundary(cell(18)),
                 }
 
             # Auto-calculate annual energy consumption
@@ -1034,7 +1257,7 @@ def import_cooling_systems(request):
         if tab_key is None:
             continue  # unknown tab — skip silently
 
-        parsed_rows = _parse_cooling_rows(tab_key, raw_rows)
+        parsed_rows = _parse_cooling_rows(tab_key, raw_rows, tab_entry.get("header"))
 
         for row_idx, row_data in enumerate(parsed_rows):
             ctype = row_data.pop("cooling_system_type")
@@ -1045,13 +1268,15 @@ def import_cooling_systems(request):
             else:
                 form = CoolingSystemAirConditionerForm(row_data)
 
-            if form.is_valid():
+            missing = web_required_errors(ctype, row_data)
+            if form.is_valid() and not missing:
                 to_save.append((form, ctype))
             else:
                 all_errors[label] = {
                     field: [str(e) for e in errs]
                     for field, errs in form.errors.items()
                 }
+                all_errors[label].update(missing)
 
     if all_errors:
         return JsonResponse({"success": False, "errors": all_errors}, status=400)
@@ -1122,7 +1347,13 @@ MAX_SPECIFIC_FAN_POWER_W_PER_CMH = 10.0
 ENERGY_CARRIER_TOLERANCE = Decimal("0.05")
 
 
-def _calc_vent_power(airflow, efficiency, units):
+# 1 ft3/min = 1.699 m3/h. The web form converts CFM with this factor before
+# airflow x Specific Fan Power (ventilation-system.html); the importer did not,
+# so a CFM airflow gave 1.7x too little fan power. Keep the two equal.
+CFM_TO_CMH = 1.699
+
+
+def _calc_vent_power(airflow, efficiency, units, airflow_unit=''):
     """
     Auto-calculate total ventilation system power input (kW) for AHU/DOAS.
     Formula: airflow (CMH) × efficiency (W/CMH) × units / 1000
@@ -1141,6 +1372,8 @@ def _calc_vent_power(airflow, efficiency, units):
     """
     try:
         a = float(airflow)
+        if str(airflow_unit or '').strip().lower() in ('cfm', 'f3m'):
+            a *= CFM_TO_CMH
         e = float(efficiency)
         u = float(units)
         if e > MAX_SPECIFIC_FAN_POWER_W_PER_CMH:
@@ -1263,7 +1496,7 @@ def _parse_ventilation_rows(vent_type, raw_rows):
             airflow_unit_raw = cell(8).lower()
 
             # Auto-calculate power_input from airflow × efficiency × units / 1000
-            computed_power = _calc_vent_power(cell(7), cell(1), units_raw)
+            computed_power = _calc_vent_power(cell(7), cell(1), units_raw, cell(8))
             if computed_power is not None:
                 row_data['power_input'] = str(computed_power)
 
@@ -1405,14 +1638,16 @@ def import_ventilation_systems(request):
         for row_idx, row_data in enumerate(parsed_rows):
             label = f"{tab_entry.get('tab', tab_name)} row {row_idx + 1}"
             form = VentilationSystemForm(row_data)
+            missing = web_required_errors('ventilation', row_data)
 
-            if form.is_valid():
+            if form.is_valid() and not missing:
                 to_save.append(form)
             else:
                 all_errors[label] = {
                     field: [str(e) for e in errs]
                     for field, errs in form.errors.items()
                 }
+                all_errors[label].update(missing)
 
     if all_errors:
         return JsonResponse({"success": False, "errors": all_errors}, status=400)
@@ -1462,6 +1697,7 @@ LIGHTING_BULB_TYPE_MAP = {
     'led downlight':                   LightingBulbType.LED_DOWNLIGHT,
     'led bulb':                        LightingBulbType.LED_BULB,
     'led (light emitting diode) lights': LightingBulbType.LED_BULB,
+    'led (light emitting diode)':      LightingBulbType.LED_BULB,   # the old example row
     'led strip':                       LightingBulbType.LED_STRIP,
     # Fluorescent variants
     'fluorescent t5':                  LightingBulbType.FLUORESCENT_T5,
@@ -1478,6 +1714,9 @@ LIGHTING_BULB_TYPE_MAP = {
     'high-pressure sodium':            LightingBulbType.HIGH_PRESSURE_SODIUM,
     'high pressure sodium':            LightingBulbType.HIGH_PRESSURE_SODIUM,
 }
+# Every web-form label too ("Fluorescent T5", "High-Pressure Sodium" ...).
+LIGHTING_BULB_TYPE_MAP.update({str(label).lower(): code for code, label in LightingBulbType.choices})
+LIGHTING_BULB_TYPE_MAP.update({code.lower(): code for code, _ in LightingBulbType.choices})
 
 # Default bulb type per tab if the "type" column is missing/unrecognised
 LIGHTING_TAB_DEFAULT_BULB = {
@@ -1488,27 +1727,37 @@ LIGHTING_TAB_DEFAULT_BULB = {
     'hid':          LightingBulbType.METAL_HALIDE,
 }
 
-# Maps Excel room type label (lower) → RoomType model value
+# The lighting types each sheet takes: the web form's grouping (its
+# LIGHTING_TYPE_MAP picks the same per-type template for these). A sheet's
+# columns are that template's fields, so a fluorescent type on the LED sheet
+# would be read without its tubes per fixture.
+LIGHTING_TAB_TYPES = {
+    'led': [LightingBulbType.LED_PANEL, LightingBulbType.LED_TUBE, LightingBulbType.LED_DOWNLIGHT,
+            LightingBulbType.LED_BULB, LightingBulbType.LED_STRIP],
+    'fluorescent': [LightingBulbType.FLUORESCENT_T5, LightingBulbType.FLUORESCENT_T8,
+                    LightingBulbType.FLUORESCENT_T12],
+    'cfl': [LightingBulbType.CFL],
+    'incandescent': [LightingBulbType.INCANDESCENT, LightingBulbType.HALOGEN],
+    'hid': [LightingBulbType.METAL_HALIDE, LightingBulbType.HIGH_PRESSURE_SODIUM],
+}
+
+# The old template's room labels, exactly as it wrote them, -> RoomType code.
+#
+# Exact labels only. This map used to hold single words too - 'office',
+# 'dining', 'kitchen', 'bedroom' - matched as substrings in both directions,
+# so "Dining area and corridor" in a school was filed as RESIDENTIAL_DINING and
+# even the label "room" matched "office: conference room". Each guess put the
+# row on another space's lighting benchmark and said nothing. They were removed
+# on 22.12.2026 (Africus review, item 1.2): the template now offers BEAT's room
+# types as a dropdown, and a name BEAT does not know is refused by name.
 ROOM_TYPE_MAP = {
-    # Direct matches (model display text)
     'office: conference room':                    RoomType.OFFICE_CONFERENCE,
     'hospital: patient room':                     RoomType.HOSPITAL_PATIENT,
     'residential: kitchen':                       RoomType.RESIDENTIAL_KITCHEN,
     'residential: dining room':                   RoomType.RESIDENTIAL_DINING,
     'commercial: general office/retail':          RoomType.COMMERCIAL_GENERAL,
     'commercial: mall / department store':        RoomType.COMMERCIAL_MALL,
-    # Partial / combined matches
-    'office':                                     RoomType.OFFICE_CONFERENCE,
-    'conference':                                 RoomType.OFFICE_CONFERENCE,
-    'hospital':                                   RoomType.HOSPITAL_PATIENT,
-    'patient':                                    RoomType.HOSPITAL_PATIENT,
     'residential: kitchen, dining, bedroom, bathroom': RoomType.RESIDENTIAL_KITCHEN,
-    'kitchen':                                    RoomType.RESIDENTIAL_KITCHEN,
-    'dining':                                     RoomType.RESIDENTIAL_DINING,
-    'bedroom':                                    RoomType.RESIDENTIAL_KITCHEN,
-    'commercial':                                 RoomType.COMMERCIAL_GENERAL,
-    'mall':                                       RoomType.COMMERCIAL_MALL,
-    'retail':                                     RoomType.COMMERCIAL_GENERAL,
 }
 
 # Maps Excel energy efficiency label → EnergyEfficiencyLabelType model value
@@ -1520,6 +1769,8 @@ ENERGY_LABEL_MAP = {
     'others':      EnergyEfficiencyLabelType.OTHERS,
     'other':       EnergyEfficiencyLabelType.OTHERS,
 }
+# The web form's labels ("BEE Star Rating", "EGAT Label No", "ESDM decree").
+ENERGY_LABEL_MAP.update({str(label).lower(): code for code, label in EnergyEfficiencyLabelType.choices})
 
 
 def _resolve_room_type(room_label):
@@ -1537,9 +1788,11 @@ def _resolve_room_type(room_label):
     different lighting power density benchmark. Every one of the 68 names now
     resolves to itself before any substring is tried.
 
-    The substring pass is kept after it, because files written against the old
-    template use wording that no longer appears in the table at all, such as
-    "Residential: Kitchen, Dining, Bedroom, Bathroom".
+    After the table, the old template's exact labels are tried, because files
+    written against it use wording that no longer appears in the table, such
+    as "Residential: Kitchen, Dining, Bedroom, Bathroom". Nothing is guessed:
+    a name that matches neither returns None, and the caller passes the name
+    on so the form can refuse it by name.
     """
     if not room_label:
         return None
@@ -1550,14 +1803,7 @@ def _resolve_room_type(room_label):
     if match:
         return match.code
 
-    for key, val in ROOM_TYPE_MAP.items():
-        if key in label or label in key:
-            logger.warning(
-                "Import: room type %r matched the legacy key %r -> %s",
-                room_label, key, val,
-            )
-            return val
-    return None
+    return ROOM_TYPE_MAP.get(label.lower())
 
 
 def _calc_lighting_power(fixtures, tubes, wattage):
@@ -1652,26 +1898,31 @@ def _parse_lighting_rows(tab_layout, raw_rows):
         row_data = {}
 
         # --- Room type ---
-        room_label = cell(0).lower()
-        room_type_val = _resolve_room_type(room_label)
-        if room_type_val:
-            row_data['room_type'] = room_type_val
+        room_label = cell(0)
+        room_type_val = _resolve_room_type(room_label.lower())
+        # An unknown name is passed through as written, not dropped: the form
+        # then refuses it as "'Teachers room' is not one of BEAT's room types"
+        # instead of the old "room_type: This field is required".
+        row_data['room_type'] = room_type_val or room_label
 
         # --- Area ---
         row_data['area_of_room'] = cell(1)
 
         # --- Lighting bulb type (col 2: "Type of lighting system") ---
-        bulb_label = cell(2).lower()
-        bulb_type = LIGHTING_BULB_TYPE_MAP.get(bulb_label)
-        if bulb_type is None:
-            # Try partial match
-            for label, val in LIGHTING_BULB_TYPE_MAP.items():
-                if label in bulb_label or bulb_label in label:
-                    bulb_type = val
-                    break
-        if bulb_type is None:
-            # Use tab-default
+        # Blank takes the sheet's default. A name that is not one of the web
+        # form's types is passed through so the form refuses it by name. It
+        # used to be matched on any shared substring ("LED" in "LED strip
+        # with halogen backup") and otherwise silently replaced by the
+        # sheet's default, which changes the benchmark the room is held to.
+        bulb_label = " ".join(cell(2).lower().split())
+        if not bulb_label:
             bulb_type = LIGHTING_TAB_DEFAULT_BULB.get(tab_layout)
+        else:
+            bulb_type = LIGHTING_BULB_TYPE_MAP.get(bulb_label, cell(2))
+            allowed = LIGHTING_TAB_TYPES.get(tab_layout)
+            if allowed and bulb_type in LightingBulbType.values and bulb_type not in allowed:
+                # The form refuses a value it does not know, naming it.
+                bulb_type = f"{cell(2)} (belongs on another lighting sheet)"
         if bulb_type:
             row_data['lighting_bulb_type'] = bulb_type
 
@@ -1794,8 +2045,9 @@ def import_lighting_systems(request):
             status=404,
         )
 
-    systems_payload = data.get("systems", [])
-    all_errors = {}
+    systems_payload, all_errors = expand_merged_tabs(
+        'lighting', data.get("systems", []), "6 Lighting")
+    # all_errors starts with the merged sheet's refused rows
     to_save = []
 
     for tab_entry in systems_payload:
@@ -1815,16 +2067,18 @@ def import_lighting_systems(request):
         parsed_rows = _parse_lighting_rows(tab_layout, raw_rows)
 
         for row_idx, row_data in enumerate(parsed_rows):
-            label = f"{tab_entry.get('tab', tab_name)} row {row_idx + 1}"
+            label = tab_entry.get('label') or f"{tab_entry.get('tab', tab_name)} row {row_idx + 1}"
+            missing = web_required_errors('lighting', row_data)
             form = LightingSystemForm(row_data)
 
-            if form.is_valid():
+            if form.is_valid() and not missing:
                 to_save.append(form)
             else:
                 all_errors[label] = {
                     field: [str(e) for e in errs]
                     for field, errs in form.errors.items()
                 }
+                all_errors[label].update(missing)
 
     if all_errors:
         return JsonResponse({"success": False, "errors": all_errors}, status=400)
@@ -1870,9 +2124,8 @@ def import_lift_escalator_system(request):
       0: number_of_lifts
       1: lift_regenerative_features  ("Yes"/"No")
       2: vvvf_sleep_mode             ("Yes"/"No")
-
-    Annual energy is optional and not present in the Excel template
-    (it is pre-filled in the UI from total_kwh × 7.5%).
+      3: annual energy, kWh/year     (optional; blank = BEAT's 7.5 % estimate,
+                                      as on the web form)
     """
     import json
     from django.db import transaction
@@ -1911,6 +2164,8 @@ def import_lift_escalator_system(request):
                 'number_of_lifts':           num_lifts_raw,
                 'lift_regenerative_features': _str(row[1]) or 'no',
                 'vvvf_sleep_mode':            _str(row[2]) or 'no',
+                # Optional metered figure, as on the web form; blank = BEAT's 7.5 % estimate.
+                'annual_energy_consumption': _str(row[3]),
             }
             break
 
@@ -2037,6 +2292,145 @@ def _calc_hws_energy(system_type, power, num, hours, days, weeks, cop_or_eff, fu
         return None
 
 
+# The fuels each hot water type offers on the web form, and the unit it shows
+# for a boiler's fuel use. Kept equal to the web form's lists by
+# test_africus_template_review (it reads hot-water-system.html).
+HWS_FUELS = {
+    HotWaterSystemType.HEAT_PUMP: ['electricity'],
+    HotWaterSystemType.BOILER: ['electricity', 'natural-gas', 'lpg', 'diesel',
+                                'kerosene', 'coal', 'other'],
+    HotWaterSystemType.SOLAR: ['electricity', 'natural-gas', 'lpg', 'solar'],
+}
+BOILER_FUEL_UNITS = {
+    'electricity': 'kWh/year',
+    'natural-gas': 'm³/year',
+    'lpg':         'kg/year',
+    'diesel':      'Liters/year',
+    'kerosene':    'Liters/year',
+    'coal':        'kg/year',
+    'other':       'units/year',
+}
+
+
+def _hws_fuel(hws_type, raw):
+    """Fuel type text -> code, or (None, reason) when it cannot be used.
+
+    Exact names only (the web label, the code, or the old aliases in
+    FUEL_TYPE_MAP). This used to match any shared substring, and a blank cell
+    matched the first entry, so a boiler with no fuel given was saved as
+    electric. A heat pump offers only electricity, so blank means that.
+    """
+    key = " ".join(str(raw or "").strip().lower().split())
+    allowed = HWS_FUELS.get(hws_type, [])
+    if not key:
+        if len(allowed) == 1:
+            return allowed[0], None
+        return None, "Fuel type is required."
+    table = dict(FUEL_TYPE_MAP)
+    table.update({str(label).lower(): code for code, label in FuelType.choices})
+    code = table.get(key)
+    if code is None:
+        return None, f"'{raw}' is not a fuel BEAT knows."
+    if code not in allowed:
+        names = ", ".join(str(FuelType(c).label) for c in allowed)
+        return None, (f"'{raw}' is not offered for this hot water system on the web form. "
+                      f"Choose one of: {names}.")
+    return code, None
+
+
+# --- One sheet for all lighting, one for all hot water (22.12.2026) ----------
+# The template used to have a sheet per lighting type (5) and per hot water
+# type (3). It now has one of each with a "Type" column, as the web form has
+# one dialog with a type picker. Each merged row is rewritten into the old
+# per-type layout, so the per-type parsers, checks and calculations are the
+# same code for both kinds of file. Older files with separate sheets still
+# arrive as before and never pass through here.
+
+MERGED_TAB = 'all'
+
+# Merged lighting columns: room, area, type, fixtures, tubes, wattage, hours,
+# days, weeks, sensors, label, stars (the fluorescent sheet's layout).
+_LIGHTING_FROM_MERGED = {
+    'fluorescent':  list(range(12)),
+    'led':          [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11],
+    'cfl':          [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11],
+    'incandescent': [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11],
+    'hid':          [0, 1, 2, 3, 5, 6, 7, 8, 10, 11],   # no sensors on the web form
+}
+
+# Merged hot water columns: type, fuel, number, hours, days, weeks, power,
+# COP / baseline efficiency, fuel consumption, fuel unit, heat recovery,
+# efficiency level.
+_HOT_WATER_FROM_MERGED = {
+    'heat-pump':    [0, 1, 2, 3, 4, 5, 7, 6, 10, 11],
+    'boiler':       [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 7],
+    'water-heater': [0, 1, 2, 3, 4, 5, 6, 10, 11, 7],
+}
+
+
+def _cell_text(row, i):
+    v = row[i] if i < len(row) else None
+    return '' if v is None else str(v).strip()
+
+
+def expand_merged_tabs(kind, systems_payload, sheet_label):
+    """Split a merged sheet's rows into per-type entries.
+
+    Returns (entries, errors). Entries look like the old per-type ones, plus
+    a 'label' naming the sheet row, so errors point at the row people see.
+    A row whose type is blank or unknown is refused by name: the type decides
+    which columns are read, so there is nothing honest to fall back to.
+    """
+    out, errors = [], {}
+    for entry in systems_payload:
+        if _str(entry.get('tab', '')).lower().strip() != MERGED_TAB:
+            out.append(entry)
+            continue
+        for idx, raw in enumerate(entry.get('rows', [])):
+            row = list(raw)
+            label = f"{sheet_label} row {idx + 1}"
+            text = " ".join(_cell_text(row, 2 if kind == 'lighting' else 0).lower().split())
+            if kind == 'lighting':
+                code = LIGHTING_BULB_TYPE_MAP.get(text)
+                tab = next((t for t, codes in LIGHTING_TAB_TYPES.items() if code in codes), None)
+                columns = _LIGHTING_FROM_MERGED.get(tab)
+            else:
+                hws = {str(lbl).lower(): c for c, lbl in HotWaterSystemType.choices}
+                hws.update({c: c for c in HotWaterSystemType.values})
+                hws.update({'water heater': 'solar', 'heat pump': 'heat-pump'})
+                code = hws.get(text)
+                tab = {'heat-pump': 'heat-pump', 'boiler': 'boiler', 'solar': 'water-heater'}.get(code)
+                columns = _HOT_WATER_FROM_MERGED.get(tab)
+            if columns is None:
+                field = 'lighting_bulb_type' if kind == 'lighting' else 'type_of_hot_water_system'
+                errors[label] = {field: [
+                    "Type is required on this sheet: pick it from the list." if not text else
+                    f"'{_cell_text(row, 2 if kind == 'lighting' else 0)}' is not a type BEAT knows. "
+                    "Pick it from the list."]}
+                continue
+            out.append({'tab': tab, 'label': label,
+                        'rows': [[row[i] if i < len(row) else None for i in columns]]})
+    return out, errors
+
+
+def _hws_baseline_efficiency(given, eff_level):
+    """'Baseline efficiency (COP)' for a boiler or water heater.
+
+    The web form asks for it separately (e.g. 0.85) and the template now has
+    the column (appended 22.12.2026). When it is blank, the efficiency level
+    is used as a fraction: 85 % -> 0.85, the same quantity in the web form's
+    form. It used to be copied unconverted (85), so imported records held a
+    value 100x the web form's. It is stored for display only; the energy uses
+    the efficiency level in both the web form and here.
+    """
+    if _str(given):
+        return _str(given)
+    try:
+        return str(Decimal(str(eff_level)) / Decimal(100))
+    except (InvalidOperation, TypeError, ValueError):
+        return eff_level
+
+
 def _parse_hot_water_rows(hws_type, raw_rows):
     """
     Parse data rows for a single hot water system tab.
@@ -2086,15 +2480,12 @@ def _parse_hot_water_rows(hws_type, raw_rows):
         row_data['type_of_hot_water_system'] = hws_type
 
         # --- Fuel type (col 1) ---
-        fuel_raw = cell(1).lower()
-        fuel_val = FUEL_TYPE_MAP.get(fuel_raw)
-        if fuel_val is None:
-            for label, val in FUEL_TYPE_MAP.items():
-                if label in fuel_raw or fuel_raw in label:
-                    fuel_val = val
-                    break
+        fuel_val, fuel_error = _hws_fuel(hws_type, cell(1))
         if fuel_val:
             row_data['fuel_type'] = fuel_val
+        else:
+            # Read by the import views, which report it against the row.
+            row_data['_fuel_error'] = fuel_error
 
         row_data['number_of_equipment'] = num_eq_raw
 
@@ -2133,12 +2524,15 @@ def _parse_hot_water_rows(hws_type, raw_rows):
             row_data['power_input']                = power
             if fuel_cons:
                 row_data['total_fuel_consumption'] = fuel_cons
-            if fuel_cons_unit:
-                row_data['fuel_consumption_unit']  = fuel_cons_unit
+            # The web form fills the unit in from the fuel and does not let
+            # anyone type it; so does this. The template's column is now
+            # marked calculated. An older file's typed unit is ignored.
+            del fuel_cons_unit
+            if fuel_val in BOILER_FUEL_UNITS:
+                row_data['fuel_consumption_unit'] = BOILER_FUEL_UNITS[fuel_val]
             row_data['heat_recovery_system']       = heat_recovery or 'no'
             row_data['equipment_efficiency_level'] = eff_level
-            # Boiler uses efficiency % as divider, no COP → set baseline_efficiency = eff_level
-            row_data['baseline_efficiency']        = eff_level
+            row_data['baseline_efficiency']        = _hws_baseline_efficiency(cell(11), eff_level)
 
             energy = _calc_hws_energy(hws_type, power, num_eq_raw, hours, days, weeks, eff_level)
 
@@ -2158,7 +2552,7 @@ def _parse_hot_water_rows(hws_type, raw_rows):
             row_data['power_input']                = power
             row_data['heat_recovery_system']       = heat_recovery or 'no'
             row_data['equipment_efficiency_level'] = eff_level
-            row_data['baseline_efficiency']        = eff_level
+            row_data['baseline_efficiency']        = _hws_baseline_efficiency(cell(9), eff_level)
 
             energy = _calc_hws_energy(hws_type, power, num_eq_raw, hours, days, weeks, eff_level,
                                       fuel_type=fuel_val_str)
@@ -2216,8 +2610,9 @@ def import_hot_water_systems(request):
             status=404,
         )
 
-    systems_payload = data.get("systems", [])
-    all_errors = {}
+    systems_payload, all_errors = expand_merged_tabs(
+        'hot_water', data.get("systems", []), "8 Hot water")
+    # all_errors starts with the merged sheet's refused rows
     to_save = []
 
     for tab_entry in systems_payload:
@@ -2237,16 +2632,18 @@ def import_hot_water_systems(request):
         parsed_rows = _parse_hot_water_rows(hws_type, raw_rows)
 
         for row_idx, row_data in enumerate(parsed_rows):
-            label = f"{tab_entry.get('tab', tab_name)} row {row_idx + 1}"
+            label = tab_entry.get('label') or f"{tab_entry.get('tab', tab_name)} row {row_idx + 1}"
+            missing = web_required_errors('hot_water', row_data)
             form = HotWaterSystemForm(row_data)
 
-            if form.is_valid():
+            if form.is_valid() and not missing:
                 to_save.append(form)
             else:
                 all_errors[label] = {
                     field: [str(e) for e in errs]
                     for field, errs in form.errors.items()
                 }
+                all_errors[label].update(missing)
 
     if all_errors:
         return JsonResponse({"success": False, "errors": all_errors}, status=400)
@@ -2858,13 +3255,27 @@ _METRIC_ALIASES = {
 
 
 def _efficiency_metric(raw):
-    """Template text -> stored metric key. Blank or unknown means COP."""
-    key = (str(raw or "").strip().lower()
-           .replace("·", " ").replace("-", " "))
-    key = " ".join(key.split())
+    """Template text -> stored metric key. Blank or unknown means COP.
+
+    Also accepts the web form's labels ("ISEER - seasonal (W/W)"), which the
+    template's dropdown offers from 22.12.2026. Unknown text still falls back
+    to COP: test_import_metric_and_country pins that decision, so it is left
+    for its owner to revisit (a dropdown now makes unknown text rare).
+    """
+    from pages.models.building_operation.air_conditioning import EfficiencyMetric
+
+    def norm(text):
+        return " ".join(str(text or "").strip().lower()
+                        .replace("·", " ").replace("-", " ").split())
+    key = norm(raw)
     if not key:
         return "cop"
-    return _METRIC_ALIASES.get(key, "cop")
+    if key in _METRIC_ALIASES:
+        return _METRIC_ALIASES[key]
+    for code, label in EfficiencyMetric.choices:
+        if key in (norm(code), norm(label)):
+            return code
+    return "cop"
 
 
 # Returned as the "error" slot when a match was only possible by using another
@@ -3052,6 +3463,301 @@ def _lookup_structural_epd(epd_name_raw, country_name_raw):
     return None, f"Structural EPD not found for name '{name}' (country: '{country}')."
 
 
+MAX_PLAUSIBLE_LAYERS = 5   # ⚠️ ASSUMPTION - see parse_structural_rows
+
+
+def parse_structural_rows(raw_rows, header=None):
+    """Read 'Structural Components - By Comp' rows into assemblies.
+
+    Returns (assemblies, errors, warnings). Nothing is written. Shared by the
+    import dialog and the admin API, so both read a file the same way: they
+    had drifted apart (the API skipped the share-of-mass conversion, so mass
+    and volume components it imported stored raw amounts as percentages).
+    """
+    cat_map = _get_structural_category_map()
+    errors = {}
+    # The template from 22.12.2026 asks the Building Part before the component,
+    # as the web form does, and Sourcing and Waste % after each material. Such
+    # rows are rewritten into the older layout below, with the three extra
+    # values read first. Without a header the older layout is assumed.
+    header = header or []
+    with_part = str((list(header) + [None, None])[1] or '').strip().lower().startswith('building part')
+    # Rows that imported but used another country's EPD. Not a failure -
+    # the row is saved - but the localised carbon factor is the wrong one,
+    # so the response says which rows to check.
+    warnings = {}
+
+    # We group rows into assemblies.
+    # Each new non-blank Building Component starts a new assembly.
+    # Within an assembly, each row is one material (EPD).
+    assemblies_to_create = []  # list of dicts
+    current_assembly = None
+
+    for row_idx, raw_row in enumerate(raw_rows):
+        row = list(raw_row) + [None] * 17
+        part_raw = None
+        if with_part:
+            part_raw = row[1]
+            row = [row[0]] + row[2:]
+
+        def cell(i):
+            v = row[i]
+            if v is None:
+                return ''
+            return str(v).strip()
+
+        sourcing_raw = cell(12) if with_part else ''
+        waste_raw    = cell(13) if with_part else ''
+        comp_raw   = cell(1)
+        tech_raw   = cell(2)
+        dim_raw    = cell(3)
+        qty_raw    = cell(4)
+        unit_raw   = cell(5)
+        comment    = cell(6)
+        title      = cell(0)
+
+        epd_name   = cell(8)
+        epd_country= cell(9)
+        epd_qty    = cell(10)
+        epd_unit   = cell(11)
+
+        label = f"structural row {row_idx + 1}"
+
+        # Separator row: Building Component present but no material data → end of group
+        if comp_raw and not tech_raw and not qty_raw:
+            current_assembly = None
+            continue
+
+        # New assembly: row has Building Component + Dimension + Quantity
+        if comp_raw and qty_raw:
+            # Resolve category
+            cat = cat_map.get(comp_raw.lower().strip())
+            if cat is None:
+                errors[label] = {"building_component": [f"Unknown building component '{comp_raw}'."]}
+                current_assembly = None
+                continue
+            if with_part:
+                part_error = resolve_building_part(part_raw, cat)
+                if part_error:
+                    errors[label] = {"building_part": [part_error]}
+                    current_assembly = None
+                    continue
+
+            # Resolve dimension
+            dim_val = DIMENSION_MAP.get(dim_raw.lower().strip())
+            if not dim_val:
+                errors[label] = {"dimension": [f"Unknown dimension '{dim_raw}'."]}
+                current_assembly = None
+                continue
+
+            # Validate assembly quantity
+            try:
+                asm_qty = float(qty_raw)
+                if asm_qty <= 0:
+                    raise ValueError
+            except (ValueError, TypeError):
+                errors[label] = {"quantity": [f"Invalid quantity '{qty_raw}'."]}
+                current_assembly = None
+                continue
+
+            # Resolve assembly unit
+            asm_unit = STRUCTURAL_UNIT_MAP.get(unit_raw.lower())
+            if not asm_unit:
+                errors[label] = {"unit": [f"Unknown unit '{unit_raw}'."]}
+                current_assembly = None
+                continue
+
+            current_assembly = {
+                "title":      title or comp_raw,
+                "category":   cat,
+                "technique_name": tech_raw,
+                "dimension":  dim_val,
+                "quantity":   asm_qty,
+                "unit":       asm_unit,
+                "comment":    comment,
+                "materials":  [],
+            }
+            assemblies_to_create.append(current_assembly)
+
+        # Material row: has EPD name and quantity (col 8+)
+        if epd_name and epd_qty:
+            if current_assembly is None:
+                errors[label] = {"epd": ["Material row found without a preceding assembly row."]}
+                continue
+
+            # Validate material quantity
+            try:
+                mat_qty = float(epd_qty)
+                if mat_qty <= 0:
+                    raise ValueError
+            except (ValueError, TypeError):
+                errors[label] = {"epd_quantity": [f"Invalid material quantity '{epd_qty}'."]}
+                continue
+
+            sourcing, sourcing_error = parse_sourcing(sourcing_raw)
+            waste_rate, waste_error = parse_waste_percent(waste_raw)
+            if sourcing_error or waste_error:
+                errors[label] = {k: [v] for k, v in (("sourcing", sourcing_error),
+                                                      ("waste", waste_error)) if v}
+                continue
+
+            # Look up EPD
+            epd, epd_error = _lookup_structural_epd(epd_name, epd_country)
+            if epd is SKIP_MATERIAL:
+                # Row deliberately carries no material (e.g. "No Insulation").
+                # Contributes zero carbon — skip without raising an error.
+                continue
+            # CROSS_COUNTRY is a warning, not a failure. The row imports with
+            # another country's localised GWP, which is wrong but better than
+            # refusing a third of every file - 37 of 100 plausible material
+            # names resolve across a border. Treating it as an error here
+            # would have rejected all of them.
+            cross_country = epd_error is CROSS_COUNTRY
+            if epd_error and not cross_country:
+                errors[label] = {"epd_name": [epd_error]}
+                continue
+            if cross_country:
+                warnings.setdefault(label, []).append(
+                    f"'{epd_name}' matched an EPD from "
+                    f"{epd.country.name if epd.country else 'another country'} "
+                    f"rather than {epd_country}; its localised carbon factor "
+                    f"differs. Check this material.")
+
+            # Derive the correct input_unit from the assembly dimension (same logic as UI)
+            from pages.views.assembly.epd_dimension_info import get_epd_dimension_info
+            _, expected_unit = get_epd_dimension_info(current_assembly["dimension"], epd.declared_unit)
+
+            # Area component, per-m2 material: the amount is a NUMBER OF LAYERS.
+            # The old template example entered the area here (240 layers of tile
+            # on a 240 m2 floor), and 107 production materials in 61 buildings
+            # carry more than 5 layers, mostly exactly 100 or the area
+            # (22.12.2026). Warned, not refused: a real build-up can have
+            # several layers.
+            # ⚠️ ASSUMPTION: more than 5 layers is the threshold for the warning.
+            if (expected_unit == Unit.UNKNOWN and epd.declared_unit == Unit.M2
+                    and mat_qty > MAX_PLAUSIBLE_LAYERS):
+                warnings.setdefault(label, []).append(
+                    f"'{epd_name}' is entered as {epd_qty} layers. On an Area component "
+                    f"a per-m2 material is the number of layers (usually 1), not the "
+                    f"area or a percentage. Check this material.")
+
+            current_assembly["materials"].append({
+                "epd":      epd,
+                "quantity": mat_qty,
+                "unit":     expected_unit,
+                "sourcing_scenario": sourcing,
+                "waste_rate": waste_rate,
+            })
+
+    # Remove assemblies that ended up with no materials
+    assemblies_to_create = [a for a in assemblies_to_create if a["materials"]]
+
+    # Normalize share-of-mass / share-of-volume materials. For mass/volume
+    # assemblies get_epd_dimension_info assigns input_unit=PERCENT, but the template
+    # provides each material's raw mass/volume, not a 0-100 share. Convert each to a
+    # percentage of the assembly total so the shares sum to 100 (the carbon calc
+    # requires this; storing raw values as 'percent' produced shares of thousands of
+    # percent that were silently skipped). The material's absolute amount still comes
+    # from the assembly quantity x share, so this preserves the mass/volume ratios.
+    for a in assemblies_to_create:
+        pct = [m for m in a["materials"] if m["unit"] == Unit.PERCENT]
+        total = sum(Decimal(str(m["quantity"])) for m in pct)
+        if pct and total > 0:
+            shares = [[m, (Decimal(str(m["quantity"])) / total * Decimal("100")).quantize(Decimal("0.01"))]
+                      for m in pct]
+            residual = Decimal("100") - sum(s for _, s in shares)
+            if residual != 0:
+                largest = max(range(len(shares)), key=lambda i: shares[i][1])
+                shares[largest][1] += residual
+            for m, s in shares:
+                m["quantity"] = s
+
+    return assemblies_to_create, errors, warnings
+
+
+def save_structural_assemblies(assemblies_to_create, user, building):
+    """Write parsed assemblies. Call inside transaction.atomic(). Returns the count."""
+    # Resolve technique → classification for each assembly
+    # (AssemblyCategoryTechnique links category + technique; used as StructuralProduct.classification)
+    from pages.models.assembly import AssemblyTechnique
+
+    saved_count = 0
+    for asm_data in assemblies_to_create:
+        # Resolve technique (optional)
+        classification = None
+        if asm_data["technique_name"]:
+            try:
+                technique = AssemblyTechnique.objects.get(
+                    name__iexact=_resolve_technique_name(
+                        asm_data["category"], asm_data["technique_name"]
+                    )
+                )
+                classification = AssemblyCategoryTechnique.objects.filter(
+                    category=asm_data["category"],
+                    technique=technique,
+                ).first()
+            except AssemblyTechnique.DoesNotExist:
+                # Still create the assembly, but say so.
+                #
+                # This used to be a bare `pass`. Migration 0046 renamed and
+                # merged techniques alongside the categories, and the
+                # template still offers the old names: 42 of the 90 in its
+                # dropdown no longer exist, including "Stones and Tiles",
+                # which its own example row uses. Every one of those
+                # imported with classification = None and said nothing.
+                #
+                # The carbon figure is unaffected - that comes from the EPD
+                # and the quantity - so this is lost metadata rather than a
+                # wrong number, which is why it went unnoticed. The mapping
+                # is not applied here because the spec's technique table
+                # carries merges and drops, not only renames, and guessing
+                # at those would put a wrong technique on the record
+                # silently. See docs/import_technique_mismatches.md.
+                logger.warning(
+                    "Import: construction technique %r is not in the "
+                    "catalogue - assembly saved without a classification",
+                    asm_data["technique_name"],
+                )
+
+        # Create Assembly
+        assembly = Assembly.objects.create(
+            created_by=user,
+            name=asm_data["title"],
+            comment=asm_data["comment"],
+            dimension=asm_data["dimension"],
+            mode=AssemblyMode.CUSTOM,
+            is_boq=False,
+            is_template=False,
+            public=False,
+            draft=False,
+        )
+
+        # Create StructuralProduct records
+        for mat in asm_data["materials"]:
+            StructuralProduct.objects.create(
+                epd=mat["epd"],
+                assembly=assembly,
+                quantity=mat["quantity"],
+                input_unit=mat["unit"],
+                classification=classification,
+                sourcing_scenario=mat.get("sourcing_scenario"),
+                waste_rate=mat.get("waste_rate"),
+            )
+
+        # Link assembly to building
+        from pages.models.building import BuildingAssembly
+        BuildingAssembly.objects.create(
+            building=building,
+            assembly=assembly,
+            quantity=asm_data["quantity"],
+            reporting_life_cycle=50,
+        )
+
+        saved_count += 1
+
+    return saved_count
+
+
 @login_required
 @require_http_methods(["POST"])
 def import_structural_components(request):
@@ -3118,245 +3824,15 @@ def import_structural_components(request):
     if not raw_rows:
         return JsonResponse({"success": True, "saved_count": 0, "building_uuid": str(building.uuid)})
 
-    cat_map = _get_structural_category_map()
-    errors = {}
-    # Rows that imported but used another country's EPD. Not a failure -
-    # the row is saved - but the localised carbon factor is the wrong one,
-    # so the response says which rows to check.
-    warnings = {}
-
-    # We group rows into assemblies.
-    # Each new non-blank Building Component starts a new assembly.
-    # Within an assembly, each row is one material (EPD).
-    assemblies_to_create = []  # list of dicts
-    current_assembly = None
-
-    for row_idx, raw_row in enumerate(raw_rows):
-        row = list(raw_row) + [None] * 17
-
-        def cell(i):
-            v = row[i]
-            if v is None:
-                return ''
-            return str(v).strip()
-
-        comp_raw   = cell(1)
-        tech_raw   = cell(2)
-        dim_raw    = cell(3)
-        qty_raw    = cell(4)
-        unit_raw   = cell(5)
-        comment    = cell(6)
-        title      = cell(0)
-
-        epd_name   = cell(8)
-        epd_country= cell(9)
-        epd_qty    = cell(10)
-        epd_unit   = cell(11)
-
-        label = f"structural row {row_idx + 1}"
-
-        # Separator row: Building Component present but no material data → end of group
-        if comp_raw and not tech_raw and not qty_raw:
-            current_assembly = None
-            continue
-
-        # New assembly: row has Building Component + Dimension + Quantity
-        if comp_raw and qty_raw:
-            # Resolve category
-            cat = cat_map.get(comp_raw.lower().strip())
-            if cat is None:
-                errors[label] = {"building_component": [f"Unknown building component '{comp_raw}'."]}
-                current_assembly = None
-                continue
-
-            # Resolve dimension
-            dim_val = DIMENSION_MAP.get(dim_raw.lower().strip())
-            if not dim_val:
-                errors[label] = {"dimension": [f"Unknown dimension '{dim_raw}'."]}
-                current_assembly = None
-                continue
-
-            # Validate assembly quantity
-            try:
-                asm_qty = float(qty_raw)
-                if asm_qty <= 0:
-                    raise ValueError
-            except (ValueError, TypeError):
-                errors[label] = {"quantity": [f"Invalid quantity '{qty_raw}'."]}
-                current_assembly = None
-                continue
-
-            # Resolve assembly unit
-            asm_unit = STRUCTURAL_UNIT_MAP.get(unit_raw.lower())
-            if not asm_unit:
-                errors[label] = {"unit": [f"Unknown unit '{unit_raw}'."]}
-                current_assembly = None
-                continue
-
-            current_assembly = {
-                "title":      title or comp_raw,
-                "category":   cat,
-                "technique_name": tech_raw,
-                "dimension":  dim_val,
-                "quantity":   asm_qty,
-                "unit":       asm_unit,
-                "comment":    comment,
-                "materials":  [],
-            }
-            assemblies_to_create.append(current_assembly)
-
-        # Material row: has EPD name and quantity (col 8+)
-        if epd_name and epd_qty:
-            if current_assembly is None:
-                errors[label] = {"epd": ["Material row found without a preceding assembly row."]}
-                continue
-
-            # Validate material quantity
-            try:
-                mat_qty = float(epd_qty)
-                if mat_qty <= 0:
-                    raise ValueError
-            except (ValueError, TypeError):
-                errors[label] = {"epd_quantity": [f"Invalid material quantity '{epd_qty}'."]}
-                continue
-
-            # Look up EPD
-            epd, epd_error = _lookup_structural_epd(epd_name, epd_country)
-            if epd is SKIP_MATERIAL:
-                # Row deliberately carries no material (e.g. "No Insulation").
-                # Contributes zero carbon — skip without raising an error.
-                continue
-            # CROSS_COUNTRY is a warning, not a failure. The row imports with
-            # another country's localised GWP, which is wrong but better than
-            # refusing a third of every file - 37 of 100 plausible material
-            # names resolve across a border. Treating it as an error here
-            # would have rejected all of them.
-            cross_country = epd_error is CROSS_COUNTRY
-            if epd_error and not cross_country:
-                errors[label] = {"epd_name": [epd_error]}
-                continue
-            if cross_country:
-                warnings.setdefault(label, []).append(
-                    f"'{epd_name}' matched an EPD from "
-                    f"{epd.country.name if epd.country else 'another country'} "
-                    f"rather than {epd_country}; its localised carbon factor "
-                    f"differs. Check this material.")
-
-            # Derive the correct input_unit from the assembly dimension (same logic as UI)
-            from pages.views.assembly.epd_dimension_info import get_epd_dimension_info
-            _, expected_unit = get_epd_dimension_info(current_assembly["dimension"], epd.declared_unit)
-
-            current_assembly["materials"].append({
-                "epd":      epd,
-                "quantity": mat_qty,
-                "unit":     expected_unit,
-            })
-
-    # Remove assemblies that ended up with no materials
-    assemblies_to_create = [a for a in assemblies_to_create if a["materials"]]
-
-    # Normalize share-of-mass / share-of-volume materials. For mass/volume
-    # assemblies get_epd_dimension_info assigns input_unit=PERCENT, but the template
-    # provides each material's raw mass/volume, not a 0-100 share. Convert each to a
-    # percentage of the assembly total so the shares sum to 100 (the carbon calc
-    # requires this; storing raw values as 'percent' produced shares of thousands of
-    # percent that were silently skipped). The material's absolute amount still comes
-    # from the assembly quantity x share, so this preserves the mass/volume ratios.
-    for a in assemblies_to_create:
-        pct = [m for m in a["materials"] if m["unit"] == Unit.PERCENT]
-        total = sum(Decimal(str(m["quantity"])) for m in pct)
-        if pct and total > 0:
-            shares = [[m, (Decimal(str(m["quantity"])) / total * Decimal("100")).quantize(Decimal("0.01"))]
-                      for m in pct]
-            residual = Decimal("100") - sum(s for _, s in shares)
-            if residual != 0:
-                largest = max(range(len(shares)), key=lambda i: shares[i][1])
-                shares[largest][1] += residual
-            for m, s in shares:
-                m["quantity"] = s
-
+    assemblies_to_create, errors, warnings = parse_structural_rows(raw_rows, data.get("header"))
     if errors:
         return JsonResponse({"success": False, "errors": errors}, status=400)
 
     if not assemblies_to_create:
         return JsonResponse({"success": True, "saved_count": 0, "building_uuid": str(building.uuid)})
 
-    # Resolve technique → classification for each assembly
-    # (AssemblyCategoryTechnique links category + technique; used as StructuralProduct.classification)
-    from pages.models.assembly import AssemblyTechnique
-
-    saved_count = 0
     with transaction.atomic():
-        for asm_data in assemblies_to_create:
-            # Resolve technique (optional)
-            classification = None
-            if asm_data["technique_name"]:
-                try:
-                    technique = AssemblyTechnique.objects.get(
-                        name__iexact=_resolve_technique_name(
-                            asm_data["category"], asm_data["technique_name"]
-                        )
-                    )
-                    classification = AssemblyCategoryTechnique.objects.filter(
-                        category=asm_data["category"],
-                        technique=technique,
-                    ).first()
-                except AssemblyTechnique.DoesNotExist:
-                    # Still create the assembly, but say so.
-                    #
-                    # This used to be a bare `pass`. Migration 0046 renamed and
-                    # merged techniques alongside the categories, and the
-                    # template still offers the old names: 42 of the 90 in its
-                    # dropdown no longer exist, including "Stones and Tiles",
-                    # which its own example row uses. Every one of those
-                    # imported with classification = None and said nothing.
-                    #
-                    # The carbon figure is unaffected - that comes from the EPD
-                    # and the quantity - so this is lost metadata rather than a
-                    # wrong number, which is why it went unnoticed. The mapping
-                    # is not applied here because the spec's technique table
-                    # carries merges and drops, not only renames, and guessing
-                    # at those would put a wrong technique on the record
-                    # silently. See docs/import_technique_mismatches.md.
-                    logger.warning(
-                        "Import: construction technique %r is not in the "
-                        "catalogue - assembly saved without a classification",
-                        asm_data["technique_name"],
-                    )
-
-            # Create Assembly
-            assembly = Assembly.objects.create(
-                created_by=request.user,
-                name=asm_data["title"],
-                comment=asm_data["comment"],
-                dimension=asm_data["dimension"],
-                mode=AssemblyMode.CUSTOM,
-                is_boq=False,
-                is_template=False,
-                public=False,
-                draft=False,
-            )
-
-            # Create StructuralProduct records
-            for mat in asm_data["materials"]:
-                StructuralProduct.objects.create(
-                    epd=mat["epd"],
-                    assembly=assembly,
-                    quantity=mat["quantity"],
-                    input_unit=mat["unit"],
-                    classification=classification,
-                )
-
-            # Link assembly to building
-            from pages.models.building import BuildingAssembly
-            BuildingAssembly.objects.create(
-                building=building,
-                assembly=assembly,
-                quantity=asm_data["quantity"],
-                reporting_life_cycle=50,
-            )
-
-            saved_count += 1
+        saved_count = save_structural_assemblies(assemblies_to_create, request.user, building)
 
     logger.info(
         f"Import structural: {saved_count} assembly(ies) saved for building {building.uuid} by {request.user}"
@@ -3366,6 +3842,329 @@ def import_structural_components(request):
         "success": True,
         "warnings": warnings,
         "saved_count": saved_count,
+        "building_uuid": str(building.uuid),
+    })
+
+
+# ---------------------------------------------------------------------------
+# Bill of Quantities sheet
+# ---------------------------------------------------------------------------
+#
+# Africus review, 11.11.2026, item 3.1: real BoQs list materials for the whole
+# structure - all the ready-mix concrete, all the rebar - not split into
+# foundations, columns, beams and slabs, so the By-Component sheet cannot take
+# them. BEAT's web UI already has a BoQ path (Assembly.is_boq, 1,305 BoQ
+# components live on 22.12.2026). This sheet feeds the same records.
+#
+# One row = one material:
+#   col 0: BoQ group          optional; rows with the same group become one
+#                             BoQ entry, blank rows go to "Bill of Quantities"
+#   col 1: Work description   optional; kept as the material's description
+#   col 2: Building component required -> AssemblyCategory
+#   col 3: Construction technique optional
+#   col 4: EPD name           required
+#   col 5: Country            required, as the component sheet
+#   col 6: Quantity           required, > 0, ABSOLUTE amount (not a share)
+#   col 7: Unit               required; must be a unit the EPD can be given in
+
+# --- Building Part, sourcing and waste, as the web form asks them -------------
+# Added 22.12.2026. The web form asks a Building Part before the component
+# (AssemblyCategory.family) and, per material, "Transport & waste (A4-A5)":
+# Sourcing (Auto / Local / National / Imported) and Waste %. The import
+# template had none of them, so every imported material took the defaults.
+# These mirror the web form's save rules (building_step_structural.py and
+# upfront.py): sourcing must be one of the three or blank, waste is a
+# percentage stored as a fraction.
+
+def resolve_building_part(part_raw, category):
+    """Check the Building Part against the component. Returns an error or None.
+
+    The part is required, as on the web form, and the component must belong
+    to it. The message names the right part, so the fix is one cell.
+    """
+    from pages.models.assembly import AssemblyFamily
+    family = getattr(category, "family", "") or ""
+    belongs = str(AssemblyFamily(family).label) if family else ""
+    text = " ".join(str(part_raw or "").strip().lower().split())
+    if not text:
+        hint = f" '{category.name}' belongs to '{belongs}'." if belongs else ""
+        return "Building Part is required, as on the web form." + hint
+    codes = {str(label).lower(): code for code, label in AssemblyFamily.choices}
+    codes.update({code: code for code in AssemblyFamily.values})
+    code = codes.get(text)
+    if code is None:
+        names = ", ".join(str(label) for _, label in AssemblyFamily.choices)
+        return f"'{part_raw}' is not a Building Part. Choose one of: {names}."
+    if family and code != family:
+        return (f"'{category.name}' belongs to '{belongs}', not '{AssemblyFamily(code).label}'. "
+                "Pick the component from the Building Part's list.")
+    return None
+
+
+SOURCING_CHOICES = {"auto": None, "local": "local", "national": "national", "imported": "imported"}
+
+
+def parse_sourcing(raw):
+    """'Local' / 'National' / 'Imported' / blank or 'Auto' -> (code or None, error)."""
+    text = " ".join(str(raw or "").strip().lower().split())
+    if not text:
+        return None, None
+    if text in SOURCING_CHOICES:
+        return SOURCING_CHOICES[text], None
+    return None, f"Sourcing '{raw}' is not one of: Auto, Local, National, Imported."
+
+
+def parse_waste_percent(raw):
+    """Waste % (0-100, '5' or '5%') -> (fraction or None, error). Blank = auto."""
+    text = str(raw or "").strip().rstrip("%").strip()
+    if not text:
+        return None, None
+    try:
+        pct = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return None, f"Waste '{raw}' is not a number."
+    if pct < 0 or pct > 100:
+        return None, f"Waste {raw} is outside 0-100 %."
+    return pct / Decimal(100), None
+
+
+BOQ_DEFAULT_GROUP = "Bill of Quantities"
+
+BOQ_UNIT_MAP = dict(STRUCTURAL_UNIT_MAP, **{
+    't': Unit.TON, 'tonne': Unit.TON, 'tons': Unit.TON,
+    'piece': Unit.PCS, 'nos': Unit.PCS,
+    'l': Unit.L, 'litre': Unit.L, 'liter': Unit.L,
+})
+
+
+def _boq_unit_for_epd(unit, quantity, epd):
+    """Return (unit, quantity, error) in a unit this EPD accepts.
+
+    A BoQ row is checked against the same list the web UI offers for the EPD
+    (EPD.get_available_units). The one conversion made here is tonnes <-> kg,
+    which is exact. Anything else is refused with the units that would work,
+    rather than converted with a density nobody entered.
+    """
+    allowed = set(epd.get_available_units())
+    if unit in allowed:
+        return unit, quantity, None
+    if unit == Unit.TON and Unit.KG in allowed:
+        return Unit.KG, quantity * Decimal("1000"), None
+    if unit == Unit.KG and Unit.TON in allowed:
+        return Unit.TON, quantity / Decimal("1000"), None
+    return None, None, (
+        "'%s' cannot be given in %s. Use one of: %s."
+        % (epd.name, unit, ", ".join(sorted(str(u) for u in allowed)))
+    )
+
+
+def boq_layout_is_web(header):
+    """True for the template from 22.12.2026, which asks what the web form's
+    BoQ dialog asks: BoQ name, Comment, Building Part, Building Component,
+    EPD name, Country, Quantity, Unit, Sourcing, Waste %. The older layout
+    (BoQ group, Work description, component, technique, ...) is read as
+    before; without a header the older layout is assumed."""
+    first = str((list(header or []) + [None])[0] or '').strip().lower()
+    return first.startswith('boq name')
+
+
+def _parse_boq_rows(raw_rows, header=None):
+    """Turn BoQ sheet rows into groups of materials.
+
+    Returns (groups, errors, warnings). `groups` keeps the order the groups
+    first appear in, each {"name": str, "comment": str, "materials": [...]}.
+    Nothing is written here, so the caller can refuse the whole sheet on any
+    error.
+    """
+    web_layout = boq_layout_is_web(header)
+    from pages.models.assembly import AssemblyTechnique
+
+    cat_map = _get_structural_category_map()
+    groups = {}
+    errors = {}
+    warnings = {}
+
+    for row_idx, raw_row in enumerate(raw_rows):
+        row = list(raw_row) + [None] * 8
+
+        def cell(i):
+            v = row[i]
+            return '' if v is None else str(v).strip()
+
+        part_raw = sourcing_raw = waste_raw = comment = ''
+        if web_layout:
+            group, comment, part_raw, comp_raw = cell(0), cell(1), cell(2), cell(3)
+            description, tech_raw = '', ''
+            epd_name, country, qty_raw, unit_raw = cell(4), cell(5), cell(6), cell(7)
+            sourcing_raw, waste_raw = cell(8), cell(9)
+        else:
+            group, description, comp_raw, tech_raw = cell(0), cell(1), cell(2), cell(3)
+            epd_name, country, qty_raw, unit_raw = cell(4), cell(5), cell(6), cell(7)
+
+        if not any((comp_raw, epd_name, qty_raw)):
+            continue  # blank or description-only line
+
+        label = f"BoQ row {row_idx + 1}"
+        row_errors = {}
+
+        if web_layout and not group:
+            row_errors["boq_name"] = ["BoQ name is required, as on the web form. "
+                                      "Rows with the same name become one BoQ."]
+
+        category = cat_map.get(comp_raw.lower()) if comp_raw else None
+        if category is None:
+            row_errors["building_component"] = [
+                f"Unknown building component '{comp_raw}'." if comp_raw
+                else "Choose a building component."]
+        elif web_layout:
+            part_error = resolve_building_part(part_raw, category)
+            if part_error:
+                row_errors["building_part"] = [part_error]
+
+        sourcing, sourcing_error = parse_sourcing(sourcing_raw)
+        if sourcing_error:
+            row_errors["sourcing"] = [sourcing_error]
+        waste_rate, waste_error = parse_waste_percent(waste_raw)
+        if waste_error:
+            row_errors["waste"] = [waste_error]
+
+        try:
+            quantity = Decimal(qty_raw)
+            if quantity <= 0:
+                raise InvalidOperation
+        except (InvalidOperation, ValueError):
+            row_errors["quantity"] = [f"Invalid quantity '{qty_raw}'."]
+            quantity = None
+
+        unit = BOQ_UNIT_MAP.get(unit_raw.lower()) if unit_raw else None
+        if unit is None:
+            row_errors["unit"] = [f"Unknown unit '{unit_raw}'." if unit_raw
+                                  else "Choose a unit."]
+
+        epd = None
+        if not epd_name:
+            row_errors["epd_name"] = ["Choose a material (EPD name)."]
+        else:
+            epd, epd_error = _lookup_structural_epd(epd_name, country)
+            if epd is SKIP_MATERIAL:
+                continue
+            if epd_error is CROSS_COUNTRY:
+                warnings.setdefault(label, []).append(
+                    f"'{epd_name}' matched an EPD from "
+                    f"{epd.country.name if epd.country else 'another country'} "
+                    f"rather than {country}; its localised carbon factor "
+                    f"differs. Check this material.")
+            elif epd_error:
+                row_errors["epd_name"] = [epd_error]
+                epd = None
+
+        if epd is not None and unit is not None and quantity is not None:
+            unit, quantity, unit_error = _boq_unit_for_epd(unit, quantity, epd)
+            if unit_error:
+                row_errors["unit"] = [unit_error]
+
+        if row_errors:
+            errors[label] = row_errors
+            continue
+
+        # Same rule as the web UI: the classification is the component plus
+        # the technique, and a component on its own is a valid classification.
+        classification = None
+        if tech_raw:
+            technique = AssemblyTechnique.objects.filter(
+                name__iexact=_resolve_technique_name(category, tech_raw)).first()
+            if technique is not None:
+                classification = AssemblyCategoryTechnique.objects.filter(
+                    category=category, technique=technique).first()
+            if classification is None:
+                warnings.setdefault(label, []).append(
+                    f"Construction technique '{tech_raw}' does not belong to "
+                    f"'{category.name}'; saved without a technique.")
+        if classification is None:
+            classification = AssemblyCategoryTechnique.objects.filter(
+                category=category, technique__isnull=True).first()
+
+        name = group or BOQ_DEFAULT_GROUP
+        groups.setdefault(name, {"name": name, "comment": "", "materials": []})
+        if comment and not groups[name]["comment"]:
+            groups[name]["comment"] = comment   # the BoQ's comment, as on the web form
+        groups[name]["materials"].append({
+            "epd": epd,
+            "quantity": quantity,
+            "unit": unit,
+            "description": description or None,
+            "classification": classification,
+            "sourcing_scenario": sourcing,
+            "waste_rate": waste_rate,
+        })
+
+    return list(groups.values()), errors, warnings
+
+
+@login_required
+@require_http_methods(["POST"])
+def import_boq(request):
+    """Save the 'Bill of Quantities (BoQ)' sheet as BoQ components.
+
+    Expects JSON {"building_uuid": str, "rows": [[col0..col7], ...]}, header
+    row already removed. All-or-nothing, like every other import step.
+    Each group becomes one Assembly(is_boq=True) linked to the building with
+    quantity 1, which is what the web UI's BoQ editor saves.
+    """
+    import json
+    from django.db import transaction
+    from pages.models.building import BuildingAssembly
+
+    try:
+        data = json.loads(request.body)
+    except (ValueError, KeyError):
+        return JsonResponse({"success": False, "errors": {"__all__": ["Invalid JSON."]}}, status=400)
+
+    try:
+        building = Building.objects.get(
+            uuid=uuid_lib.UUID(_str(data.get("building_uuid"))), created_by=request.user)
+    except (ValueError, Building.DoesNotExist):
+        return JsonResponse(
+            {"success": False, "errors": {"__all__": ["Building not found."]}}, status=404)
+
+    groups, errors, warnings = _parse_boq_rows(data.get("rows") or [], data.get("header"))
+    if errors:
+        return JsonResponse({"success": False, "errors": errors}, status=400)
+
+    with transaction.atomic():
+        for group in groups:
+            assembly = Assembly.objects.create(
+                created_by=request.user,
+                name=group["name"],
+                comment=group.get("comment") or None,
+                mode=AssemblyMode.CUSTOM,
+                is_boq=True,
+                is_template=False,
+                public=False,
+                draft=False,
+            )
+            for mat in group["materials"]:
+                StructuralProduct.objects.create(
+                    epd=mat["epd"],
+                    assembly=assembly,
+                    quantity=mat["quantity"],
+                    input_unit=mat["unit"],
+                    description=mat["description"],
+                    classification=mat["classification"],
+                    sourcing_scenario=mat["sourcing_scenario"],
+                    waste_rate=mat["waste_rate"],
+                )
+            BuildingAssembly.objects.create(
+                building=building, assembly=assembly,
+                quantity=1, reporting_life_cycle=50,
+            )
+
+    logger.info("Import BoQ: %s group(s) saved for building %s by %s",
+                len(groups), building.uuid, request.user)
+    return JsonResponse({
+        "success": True,
+        "warnings": warnings,
+        "saved_count": len(groups),
         "building_uuid": str(building.uuid),
     })
 
@@ -3430,11 +4229,27 @@ def view_import_building_step(request, step_id):
         # One file, filled in as a worked example. A blank template and a
         # separate example were tried and only raised the question of which
         # one to open; the dialog now says to type over the example instead.
-        try:
-            context["import_template_url"] = static("docs/import-template.xlsx")
-        except Exception:
-            context["import_template_url"] = None
+        #
+        # The file is built on download from the live catalogue (see
+        # pages/import_template.py), so its EPD, room-type and technique
+        # dropdowns match what this BEAT will accept.
+        context["import_template_url"] = reverse("import_template_download")
     return render(request, f"pages/home/import-dialog/{step_id}.html", context)
+
+
+@login_required
+@require_http_methods(["GET"])
+def import_template_download(request):
+    """Serve the import template, generated from the catalogue as it is now."""
+    from django.http import HttpResponse
+    from pages.import_template import build_import_template, template_filename
+
+    response = HttpResponse(
+        build_import_template(),
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    response["Content-Disposition"] = f'attachment; filename="{template_filename()}"'
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -3448,7 +4263,7 @@ def import_building_name_location(request):
     Process Tab 1 (Building Name and Location) from the import template.
 
     Expects multipart/form-data or JSON with fields:
-      building_name, address, country, region (optional), city,
+      building_name, address, country, region (required), city,
       longitude (optional), latitude (optional),
       building_uuid (optional — if re-submitting to update)
 
@@ -3487,9 +4302,9 @@ def import_building_name_location(request):
     if country_err:
         errors["country"] = country_err
 
-    # --- Region (optional) ---
+    # --- Region (required, as on the web form) ---
     region = None
-    if country and region_name:
+    if country:
         region, region_err = _resolve_region(region_name, country)
         if region_err:
             errors["region"] = region_err
@@ -3497,7 +4312,7 @@ def import_building_name_location(request):
     # --- City ---
     city = None
     if country:
-        city, city_err = _resolve_city(city_name, country)
+        city, city_err = _resolve_city(city_name, country, region)
         if city_err:
             errors["city"] = city_err
     elif not city_name:
@@ -3562,214 +4377,189 @@ def import_building_name_location(request):
 # Tab 2 — Building Details
 # ---------------------------------------------------------------------------
 
+def _set_document_files(building, file_type, intent, new_files):
+    """Save drawings or BoQ files the way the web form does (building_step_files).
+
+    intent "yes": files given replace that type's old files and the status is
+    UPLOADED; no files means AVAILABLE_PENDING, the web form's "upload later".
+    intent "no": that type's files are removed and the status NOT_AVAILABLE.
+    Returns the status to store.
+    """
+    DocStatus = Building.DocumentStatus
+    old = building.boq_files.filter(file_type=file_type)
+    if intent and new_files:
+        for f in old:
+            try:
+                if os.path.isfile(f.file.path):
+                    os.remove(f.file.path)
+            except Exception:
+                pass
+            f.delete()
+        for f in new_files:
+            BuildingBoQFile.objects.create(
+                building=building, file=f, original_filename=f.name, file_type=file_type)
+        return DocStatus.UPLOADED
+    if intent:
+        return DocStatus.UPLOADED if old.exists() else DocStatus.AVAILABLE_PENDING
+    for f in old:
+        try:
+            if os.path.isfile(f.file.path):
+                os.remove(f.file.path)
+        except Exception:
+            pass
+        f.delete()
+    return DocStatus.NOT_AVAILABLE
+
+
+def apply_building_details(building, data, files, validate_file):
+    """Validate and save sheet 2 (Building Details). Returns an errors dict.
+
+    The one implementation behind both the import dialog
+    (import_building_details) and the admin API
+    (BuildingImportDetailsView). They were two copies of the same 150 lines;
+    each new web-form field would otherwise have had to be added twice, and
+    the copies drift (AGENTS.md rule 3).
+
+    Fields follow the web form's Building Details page: building type and
+    sub-type, seismic zone, climate, assessment period, construction year,
+    total and conditioned floor area, floors above and below ground, the
+    annual energy total from bills, and the three yes/no questions
+    (certification, design drawings, BoQ). Nothing is saved if anything is
+    wrong.
+    """
+    errors = {}
+    country = building.country
+
+    cat_subcat, err = _resolve_building_type(
+        data.get("building_type"), data.get("building_subtype"), country)
+    if err:
+        errors["building_type"] = err
+
+    seismic_zone, err = _resolve_seismic_zone(data.get("seismic_zone"), country)
+    if err:
+        errors["seismic_zone"] = err
+
+    climate_value, err = _resolve_climate(data.get("climate_type"))
+    if err:
+        errors["climate_type"] = err
+
+    def number(key, label, cast, required=False, minimum=None, maximum=None, positive=False):
+        raw = _str(data.get(key))
+        if not raw:
+            if required:
+                errors[key] = f"{label} is required."
+            return None
+        try:
+            value = cast(float(raw)) if cast is int else Decimal(raw)
+        except (ValueError, TypeError, InvalidOperation):
+            errors[key] = f"{label} must be a number."
+            return None
+        if positive and value <= 0:
+            errors[key] = f"{label} must be greater than zero."
+        elif minimum is not None and value < minimum:
+            errors[key] = f"{label} must be at least {minimum}."
+        elif maximum is not None and value > maximum:
+            errors[key] = f"{label} must be at most {maximum}."
+        return value
+
+    assessment_period = number("assessment_period", "Assessment period", int, required=True, positive=True)
+    total_floor_area = number("total_floor_area", "Total floor area", Decimal, required=True, positive=True)
+    conditioned_floor_area = number("conditioned_floor_area", "Conditioned floor area", Decimal, minimum=0)
+    construction_year = number("construction_year", "Construction year", int)
+    # Same limits as the model's validators.
+    floors_above_ground = number("floors_above_ground", "Floors above ground", int, minimum=0, maximum=1000)
+    floors_below_ground = number("floors_below_ground", "Floors below ground", int, minimum=0, maximum=100)
+    bill_total_kwh = number("bill_total_kwh", "Total annual energy consumption from bills", Decimal, minimum=0)
+
+    has_certification = _bool_from_excel(data.get("has_certification", "no"))
+    # A file from the older template answers drawings and BoQ in one column;
+    # the dialog then sends the same answer for both. An API caller that
+    # sends no drawings answer leaves the drawings as they are.
+    drawings_given = "has_design_drawings" in data
+    has_drawings = _bool_from_excel(data.get("has_design_drawings", "no"))
+    has_boq = _bool_from_excel(data.get("has_boq", "no"))
+
+    # Files are optional, as on the web form: "Yes" without a file is saved
+    # as available, upload pending, and the file can be added there later.
+    cert_file = files.get("certification_file") if has_certification else None
+    drawing_files = files.getlist("design_drawing_files") if has_drawings else []
+    boq_files = files.getlist("boq_files") if has_boq else []
+    for label, key, group in (("Certification file", "certification_file", [cert_file] if cert_file else []),
+                              ("Design drawing", "design_drawing_files", drawing_files),
+                              ("BoQ file", "boq_files", boq_files)):
+        for f in group:
+            msg = validate_file(f)
+            if msg:
+                errors[key] = f"{label} '{f.name}': {msg}"
+                break
+
+    if errors:
+        return errors
+
+    building.category = cat_subcat
+    building.climate_zone = climate_value
+    building.reference_period = assessment_period
+    building.total_floor_area = total_floor_area
+    if seismic_zone is not None:
+        building.seismic_zone = seismic_zone
+    if conditioned_floor_area is not None:
+        building.cond_floor_area = conditioned_floor_area
+    if construction_year is not None:
+        building.construction_year = construction_year
+    if floors_above_ground is not None:
+        building.floors_above_ground = floors_above_ground
+    if floors_below_ground is not None:
+        building.floors_below_ground = floors_below_ground
+
+    building.has_certification = has_certification
+    if cert_file or (not has_certification and building.certification_file):
+        if building.certification_file:
+            try:
+                if os.path.isfile(building.certification_file.path):
+                    os.remove(building.certification_file.path)
+            except Exception:
+                pass
+        building.certification_file = cert_file or None
+
+    if drawings_given:
+        building.design_drawings_status = _set_document_files(
+            building, BuildingBoQFile.FILE_TYPE_DRAWING, has_drawings, drawing_files)
+    building.boq_status = _set_document_files(
+        building, BuildingBoQFile.FILE_TYPE_BOQ, has_boq, boq_files)
+    building.save()
+
+    if bill_total_kwh is not None:
+        # Same store as the web form (add_building_steps): the metered total,
+        # from which plug and equipment loads are derived by difference.
+        from pages.models.building_operation.energy_summary import EnergySummary
+        summary, _ = EnergySummary.objects.get_or_create(building=building)
+        summary.total_override_kwh = bill_total_kwh
+        summary.save(update_fields=["total_override_kwh"])
+    return {}
+
+
 @login_required
 @require_http_methods(["POST"])
 def import_building_details(request):
-    """
-    Process Tab 2 (Building Details) from the import template.
-
-    Expects multipart/form-data with fields:
-      building_uuid (required),
-      building_type (e.g. "Homes - middle income"),
-      climate_type, assessment_period, total_floor_area,
-      conditioned_floor_area (optional), construction_year (optional),
-      floors_below_ground (optional),
-      has_certification ("Yes"/"No"), certification_file (file, if yes),
-      has_boq ("Yes"/"No"), boq_files (one or more files, if yes)
-    """
-    import os
-
+    """Process Tab 2 (Building Details). See apply_building_details."""
     building_uuid_str = request.POST.get("building_uuid", "").strip()
     if not building_uuid_str:
         return JsonResponse(
             {"success": False, "errors": {"__all__": ["building_uuid is required."]}},
             status=400,
         )
-
     try:
-        uuid_obj = uuid_lib.UUID(building_uuid_str)
-        building = Building.objects.get(uuid=uuid_obj, created_by=request.user)
+        building = Building.objects.get(uuid=uuid_lib.UUID(building_uuid_str), created_by=request.user)
     except (ValueError, Building.DoesNotExist):
         return JsonResponse(
             {"success": False, "errors": {"__all__": ["Building not found."]}},
             status=404,
         )
 
-    errors = {}
-
-    # --- Building type ---
-    building_type_str = _str(request.POST.get("building_type"))
-    cat_subcat, bt_err = _resolve_building_type(building_type_str)
-    if bt_err:
-        errors["building_type"] = bt_err
-
-    # --- Climate type ---
-    climate_value, climate_err = _resolve_climate(request.POST.get("climate_type"))
-    if climate_err:
-        errors["climate_type"] = climate_err
-
-    # --- Assessment period ---
-    assessment_period_raw = _str(request.POST.get("assessment_period"))
-    assessment_period = None
-    if not assessment_period_raw:
-        errors["assessment_period"] = "Assessment period is required."
-    else:
-        try:
-            assessment_period = int(float(assessment_period_raw))
-            if assessment_period <= 0:
-                errors["assessment_period"] = "Assessment period must be a positive number."
-        except (ValueError, TypeError):
-            errors["assessment_period"] = "Assessment period must be a valid number."
-
-    # --- Total floor area ---
-    total_floor_area_raw = _str(request.POST.get("total_floor_area"))
-    total_floor_area = None
-    if not total_floor_area_raw:
-        errors["total_floor_area"] = "Total floor area is required."
-    else:
-        try:
-            total_floor_area = float(total_floor_area_raw)
-            if total_floor_area <= 0:
-                errors["total_floor_area"] = "Total floor area must be greater than zero."
-        except (ValueError, TypeError):
-            errors["total_floor_area"] = "Total floor area must be a valid number."
-
-    # --- Optional numeric fields ---
-    conditioned_floor_area = None
-    cfa_raw = _str(request.POST.get("conditioned_floor_area"))
-    if cfa_raw:
-        try:
-            conditioned_floor_area = float(cfa_raw)
-        except (ValueError, TypeError):
-            errors["conditioned_floor_area"] = "Conditioned floor area must be a valid number."
-
-    construction_year = None
-    cy_raw = _str(request.POST.get("construction_year"))
-    if cy_raw:
-        try:
-            construction_year = int(float(cy_raw))
-        except (ValueError, TypeError):
-            errors["construction_year"] = "Construction year must be a valid year."
-
-    floors_below_ground = None
-    fbg_raw = _str(request.POST.get("floors_below_ground"))
-    if fbg_raw:
-        try:
-            floors_below_ground = int(float(fbg_raw))
-        except (ValueError, TypeError):
-            errors["floors_below_ground"] = "Floors below ground must be a valid number."
-
-    # --- Boolean flags ---
-    has_certification = _bool_from_excel(request.POST.get("has_certification", "no"))
-    has_boq = _bool_from_excel(request.POST.get("has_boq", "no"))
-
-    # --- File validation ---
-    from pages.views.building.building_step_files import (
-        ALLOWED_EXTENSIONS,
-        MAX_FILE_SIZE_BYTES,
-        _validate_file,
-    )
-
-    if has_certification:
-        cert_file = request.FILES.get("certification_file")
-        if not cert_file:
-            errors["certification_file"] = (
-                "A certification file is required when 'Has certification' is Yes."
-            )
-        else:
-            cert_err = _validate_file(cert_file)
-            if cert_err:
-                errors["certification_file"] = f"Certification file: {cert_err}"
-
-    if has_boq:
-        boq_files = request.FILES.getlist("boq_files")
-        if not boq_files:
-            errors["boq_files"] = (
-                "At least one BoQ file is required when 'Has BoQ' is Yes."
-            )
-        else:
-            for f in boq_files:
-                boq_err = _validate_file(f)
-                if boq_err:
-                    errors["boq_files"] = f"BoQ file '{f.name}': {boq_err}"
-                    break
-
+    from pages.views.building.building_step_files import _validate_file
+    errors = apply_building_details(building, request.POST, request.FILES, _validate_file)
     if errors:
         return JsonResponse({"success": False, "errors": errors}, status=400)
-
-    # --- Apply changes to building ---
-    if cat_subcat:
-        building.category = cat_subcat
-    building.climate_zone = climate_value
-    building.reference_period = assessment_period
-    building.total_floor_area = total_floor_area
-
-    if conditioned_floor_area is not None:
-        building.cond_floor_area = conditioned_floor_area
-    if construction_year is not None:
-        building.construction_year = construction_year
-    if floors_below_ground is not None:
-        building.floors_below_ground = floors_below_ground
-
-    building.has_certification = has_certification
-    from pages.models.building import Building as _Bld
-    _DS = _Bld.DocumentStatus
-    building.boq_status = _DS.UPLOADED if has_boq else _DS.NOT_AVAILABLE
-
-    # --- Handle certification file ---
-    if has_certification:
-        cert_file = request.FILES.get("certification_file")
-        if cert_file:
-            # Remove old file if present
-            if building.certification_file:
-                try:
-                    old_path = building.certification_file.path
-                    if os.path.isfile(old_path):
-                        os.remove(old_path)
-                except Exception:
-                    pass
-            building.certification_file = cert_file
-    else:
-        # Clear existing cert file if user says No
-        if building.certification_file:
-            try:
-                old_path = building.certification_file.path
-                if os.path.isfile(old_path):
-                    os.remove(old_path)
-            except Exception:
-                pass
-            building.certification_file = None
-
-    building.save()
-
-    # --- Handle BoQ files ---
-    if has_boq:
-        new_boq_files = request.FILES.getlist("boq_files")
-        if new_boq_files:
-            # Remove existing BoQ files
-            for old_file in building.boq_files.all():
-                try:
-                    if os.path.isfile(old_file.file.path):
-                        os.remove(old_file.file.path)
-                except Exception:
-                    pass
-                old_file.delete()
-            # Save new ones
-            for f in new_boq_files:
-                BuildingBoQFile.objects.create(
-                    building=building,
-                    file=f,
-                    original_filename=f.name,
-                )
-    else:
-        # Remove all existing BoQ files if user says No
-        for old_file in building.boq_files.all():
-            try:
-                if os.path.isfile(old_file.file.path):
-                    os.remove(old_file.file.path)
-            except Exception:
-                pass
-            old_file.delete()
 
     logger.info(f"Import Tab 2: building {building.uuid} details saved by {request.user}")
 

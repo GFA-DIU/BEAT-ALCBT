@@ -43,6 +43,8 @@ from .views.building.hot_water_system import (
     create_or_update_hot_water_system, delete_hot_water_system,
     get_hot_water_systems)
 from .views.building.import_building import (cancel_import,
+                                             import_boq,
+                                             import_template_download,
                                              import_building_details,
                                              import_building_name_location,
                                              import_cooling_systems,
@@ -178,5 +180,7 @@ urlpatterns = [
     path("import-dialog/import/hot-water-systems/", import_hot_water_systems, name="import_hot_water_systems"),
     path("import-dialog/import/energy-carriers/", import_operational_energy_carriers, name="import_energy_carriers"),
     path("import-dialog/import/structural-components/", import_structural_components, name="import_structural_components"),
+    path("import-dialog/import/boq/", import_boq, name="import_boq"),
+    path("import-dialog/template.xlsx", import_template_download, name="import_template_download"),
     path("import-dialog/import/cancel/", cancel_import, name="import_building_cancel"),
 ]

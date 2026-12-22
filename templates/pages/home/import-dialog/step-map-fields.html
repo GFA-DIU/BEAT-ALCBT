@@ -90,14 +90,19 @@
       { tab: i18n.tabNameLocation,    header: "{% translate 'Longitude' %}",                          value: t1.longitude,                 required: false },
       { tab: i18n.tabNameLocation,    header: "{% translate 'Latitude' %}",                           value: t1.latitude,                  required: false },
       { tab: i18n.tabBuildingDetails, header: "{% translate 'Building type' %}",                      value: t2.building_type,             required: true },
+      { tab: i18n.tabBuildingDetails, header: "{% translate 'Building sub-type' %}",                  value: t2.building_subtype || (t2.building_type && /\s[-–—]\s/.test(t2.building_type) ? t2.building_type : ''), required: true },
+      { tab: i18n.tabBuildingDetails, header: "{% translate 'Seismic zone / risk level' %}",          value: t2.seismic_zone,              required: false },
       { tab: i18n.tabBuildingDetails, header: "{% translate 'Area climate type' %}",                  value: t2.climate_type,              required: true },
       { tab: i18n.tabBuildingDetails, header: "{% translate 'Assessment period (years)' %}",          value: t2.assessment_period,         required: true },
+      { tab: i18n.tabBuildingDetails, header: "{% translate 'Construction year' %}",                  value: t2.construction_year,         required: false },
       { tab: i18n.tabBuildingDetails, header: "{% translate 'Total floor area (m²)' %}",              value: t2.total_floor_area,          required: true },
-      { tab: i18n.tabBuildingDetails, header: "{% translate 'Conditioned floor area (m²)' %}",        value: t2.conditioned_floor_area,    required: true },
-      { tab: i18n.tabBuildingDetails, header: "{% translate 'Construction year' %}",                  value: t2.construction_year,         required: true },
+      { tab: i18n.tabBuildingDetails, header: "{% translate 'Conditioned floor area (m²)' %}",        value: t2.conditioned_floor_area,    required: false },
+      { tab: i18n.tabBuildingDetails, header: "{% translate 'Floors above ground' %}",                value: t2.floors_above_ground,       required: false },
       { tab: i18n.tabBuildingDetails, header: "{% translate 'Floors below ground' %}",                value: t2.floors_below_ground,       required: false },
-      { tab: i18n.tabBuildingDetails, header: "{% translate 'Has certification' %}",                  value: t2.has_certification,         required: false },
-      { tab: i18n.tabBuildingDetails, header: "{% translate 'Has BoQ / design drawings' %}",          value: t2.has_boq,                   required: false },
+      { tab: i18n.tabBuildingDetails, header: "{% translate 'Total annual energy from bills (kWh/yr)' %}", value: t2.bill_total_kwh,         required: false },
+      { tab: i18n.tabBuildingDetails, header: "{% translate 'Green building certification completed' %}", value: t2.has_certification,      required: false },
+      { tab: i18n.tabBuildingDetails, header: "{% translate 'Design drawings available' %}",          value: t2.has_design_drawings,       required: false },
+      { tab: i18n.tabBuildingDetails, header: "{% translate 'Bill of Quantities (BoQ) available' %}", value: t2.has_boq,                   required: false },
       { tab: i18n.tabOpSchedule,      header: "{% translate 'Number of residents' %}",                value: t3.num_residents,             required: true },
       { tab: i18n.tabOpSchedule,      header: "{% translate 'Annual operating schedule (Hours/Day)' %}", value: t3.hours_per_workday,      required: true },
       { tab: i18n.tabOpSchedule,      header: "{% translate 'Annual operating schedule (Days/Week)' %}", value: t3.workdays_per_week,      required: true },
@@ -162,17 +167,17 @@
 
       // Tab labels
       const COOLING_LABELS = {
-        'window ac': 'Window AC', 'split ac': 'Split AC', 'vrf': 'VRF',
+        'window ac': 'Window AC', 'split ac': 'Split AC', 'cassette ac': 'Cassette AC', 'vrf': 'VRF',
         'packagedductab': 'Packaged / Ducted', 'water cooled': 'Water-cooled Chiller', 'air cooled': 'Air-cooled Chiller',
       };
       const VENT_LABELS = {
         'ahu': 'AHU', 'fcu': 'FCU', 'ceilingwa': 'Cassette AC', 'doas': 'DOAS', 'ceilingex': 'Ceiling / Exhaust Fan',
       };
       const LIGHTING_LABELS = {
-        'led': 'LED', 'fluorescent': 'Fluorescent', 'cfl': 'CFL', 'incandescent': 'Incandescent', 'hid': 'HID',
+        'all': 'All types', 'led': 'LED', 'fluorescent': 'Fluorescent', 'cfl': 'CFL', 'incandescent': 'Incandescent', 'hid': 'HID',
       };
       const HWS_LABELS = {
-        'heat-pump': 'Heat Pump', 'boiler': 'Boiler', 'water-heater': 'Water Heater',
+        'all': 'All types', 'heat-pump': 'Heat Pump', 'boiler': 'Boiler', 'water-heater': 'Water Heater',
       };
 
       // Cooling Systems
@@ -222,6 +227,13 @@
       if (sc.length > 0) {
         addSection(i18n.secStructural);
         addCountRow(i18n.secStructural, i18n.byComponent, sc.length);
+      }
+
+      // Bill of Quantities
+      const boq = state.boqRows || [];
+      if (boq.length > 0) {
+        if (sc.length === 0) addSection(i18n.secStructural);
+        addCountRow(i18n.secStructural, "{% translate 'Bill of Quantities' %}", boq.length);
       }
 
       // Update status alert based on whether any required fields are missing

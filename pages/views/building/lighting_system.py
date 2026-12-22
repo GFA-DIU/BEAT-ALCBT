@@ -23,7 +23,7 @@ def _serialize(system):
         'id': system.id,
         'room_type': system.room_type,
         'room_type_display': system.get_room_type_display(),
-        'area_of_room': system.area_of_room,
+        'area_of_room': float(system.area_of_room) if system.area_of_room is not None else None,
         'lighting_bulb_type': system.lighting_bulb_type,
         'lighting_bulb_type_display': system.get_lighting_bulb_type_display(),
         'number_of_bulbs': system.number_of_bulbs,

@@ -125,7 +125,7 @@ def _serialize_lighting(s):
         "id": s.id,
         "room_type": s.room_type,
         "room_type_display": s.get_room_type_display(),
-        "area_of_room": s.area_of_room,
+        "area_of_room": float(s.area_of_room) if s.area_of_room is not None else None,
         "lighting_bulb_type": s.lighting_bulb_type,
         "lighting_bulb_type_display": s.get_lighting_bulb_type_display(),
         "number_of_bulbs": s.number_of_bulbs,
