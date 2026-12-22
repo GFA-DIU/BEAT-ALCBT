@@ -16,7 +16,7 @@ def test_the_energy_carrier_rows_say_so():
 
 
 def test_the_structural_rows_say_so():
-    src = inspect.getsource(ib.import_structural_components)
+    src = inspect.getsource(ib.parse_structural_rows)
     assert 'f"structural row {row_idx + 1}"' in src
 
 

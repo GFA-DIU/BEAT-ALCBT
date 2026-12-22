@@ -29,14 +29,19 @@ from pages.views.building.import_building import (
     _resolve_region,
     _resolve_city,
     _resolve_building_type,
+    apply_building_details,
     _resolve_climate,
     _parse_cooling_rows,
+    web_required_errors,
+    expand_merged_tabs,
     _parse_ventilation_rows,
     _parse_lighting_rows,
     _parse_hot_water_rows,
     _lookup_energy_carrier_epd,
     _get_structural_category_map,
     _lookup_structural_epd,
+    parse_structural_rows,
+    save_structural_assemblies,
     COOLING_TAB_MAP,
     VENTILATION_TAB_MAP,
     LIGHTING_TAB_LAYOUT,
@@ -242,14 +247,14 @@ class BuildingImportNameLocationView(APIView):
             errors["country"] = country_err
 
         region = None
-        if country and region_name:
+        if country:
             region, region_err = _resolve_region(region_name, country)
             if region_err:
                 errors["region"] = region_err
 
         city = None
         if country:
-            city, city_err = _resolve_city(city_name, country)
+            city, city_err = _resolve_city(city_name, country, region)
             if city_err:
                 errors["city"] = city_err
         elif not city_name:
@@ -346,157 +351,10 @@ class BuildingImportDetailsView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        errors = {}
-
-        cat_subcat, bt_err = _resolve_building_type(_str(request.data.get("building_type")))
-        if bt_err:
-            errors["building_type"] = bt_err
-
-        climate_value, climate_err = _resolve_climate(request.data.get("climate_type"))
-        if climate_err:
-            errors["climate_type"] = climate_err
-
-        assessment_period_raw = _str(request.data.get("assessment_period"))
-        assessment_period = None
-        if not assessment_period_raw:
-            errors["assessment_period"] = "Assessment period is required."
-        else:
-            try:
-                assessment_period = int(float(assessment_period_raw))
-                if assessment_period <= 0:
-                    errors["assessment_period"] = "Assessment period must be a positive number."
-            except (ValueError, TypeError):
-                errors["assessment_period"] = "Assessment period must be a valid number."
-
-        total_floor_area_raw = _str(request.data.get("total_floor_area"))
-        total_floor_area = None
-        if not total_floor_area_raw:
-            errors["total_floor_area"] = "Total floor area is required."
-        else:
-            try:
-                total_floor_area = float(total_floor_area_raw)
-                if total_floor_area <= 0:
-                    errors["total_floor_area"] = "Total floor area must be greater than zero."
-            except (ValueError, TypeError):
-                errors["total_floor_area"] = "Total floor area must be a valid number."
-
-        conditioned_floor_area = None
-        cfa_raw = _str(request.data.get("conditioned_floor_area"))
-        if cfa_raw:
-            try:
-                conditioned_floor_area = float(cfa_raw)
-            except (ValueError, TypeError):
-                errors["conditioned_floor_area"] = "Conditioned floor area must be a valid number."
-
-        construction_year = None
-        cy_raw = _str(request.data.get("construction_year"))
-        if cy_raw:
-            try:
-                construction_year = int(float(cy_raw))
-            except (ValueError, TypeError):
-                errors["construction_year"] = "Construction year must be a valid year."
-
-        floors_below_ground = None
-        fbg_raw = _str(request.data.get("floors_below_ground"))
-        if fbg_raw:
-            try:
-                floors_below_ground = int(float(fbg_raw))
-            except (ValueError, TypeError):
-                errors["floors_below_ground"] = "Floors below ground must be a valid number."
-
-        has_certification = _bool_from_excel(request.data.get("has_certification", "no"))
-        has_boq = _bool_from_excel(request.data.get("has_boq", "no"))
-
         from api.views.building_files import _validate_file
-
-        if has_certification:
-            cert_file = request.FILES.get("certification_file")
-            if not cert_file:
-                errors["certification_file"] = "A certification file is required when 'Has certification' is Yes."
-            else:
-                cert_err = _validate_file(cert_file)
-                if cert_err:
-                    errors["certification_file"] = f"Certification file: {cert_err}"
-
-        if has_boq:
-            boq_files = request.FILES.getlist("boq_files")
-            if not boq_files:
-                errors["boq_files"] = "At least one BoQ file is required when 'Has BoQ' is Yes."
-            else:
-                for f in boq_files:
-                    boq_err = _validate_file(f)
-                    if boq_err:
-                        errors["boq_files"] = f"BoQ file '{f.name}': {boq_err}"
-                        break
-
+        errors = apply_building_details(building, request.data, request.FILES, _validate_file)
         if errors:
             return Response({"success": False, "errors": errors}, status=status.HTTP_400_BAD_REQUEST)
-
-        if cat_subcat:
-            building.category = cat_subcat
-        building.climate_zone = climate_value
-        building.reference_period = assessment_period
-        building.total_floor_area = total_floor_area
-
-        if conditioned_floor_area is not None:
-            building.cond_floor_area = conditioned_floor_area
-        if construction_year is not None:
-            building.construction_year = construction_year
-        if floors_below_ground is not None:
-            building.floors_below_ground = floors_below_ground
-
-        building.has_certification = has_certification
-        from pages.models.building import Building as _Bld
-        _DS = _Bld.DocumentStatus
-        building.boq_status = _DS.UPLOADED if has_boq else _DS.NOT_AVAILABLE
-
-        if has_certification:
-            cert_file = request.FILES.get("certification_file")
-            if cert_file:
-                if building.certification_file:
-                    try:
-                        old_path = building.certification_file.path
-                        if os.path.isfile(old_path):
-                            os.remove(old_path)
-                    except Exception:
-                        pass
-                building.certification_file = cert_file
-        else:
-            if building.certification_file:
-                try:
-                    old_path = building.certification_file.path
-                    if os.path.isfile(old_path):
-                        os.remove(old_path)
-                except Exception:
-                    pass
-                building.certification_file = None
-
-        building.save()
-
-        if has_boq:
-            new_boq_files = request.FILES.getlist("boq_files")
-            if new_boq_files:
-                for old_file in building.boq_files.all():
-                    try:
-                        if os.path.isfile(old_file.file.path):
-                            os.remove(old_file.file.path)
-                    except Exception:
-                        pass
-                    old_file.delete()
-                for f in new_boq_files:
-                    BuildingBoQFile.objects.create(
-                        building=building,
-                        file=f,
-                        original_filename=f.name,
-                    )
-        else:
-            for old_file in building.boq_files.all():
-                try:
-                    if os.path.isfile(old_file.file.path):
-                        os.remove(old_file.file.path)
-                except Exception:
-                    pass
-                old_file.delete()
 
         logger.info("API Import Step 2: building %s details saved by %s", building.uuid, request.user)
         return Response({"success": True, "building_uuid": str(building.uuid)})
@@ -715,7 +573,7 @@ class BuildingImportCoolingSystemsView(APIView):
             if tab_key is None:
                 continue
 
-            parsed_rows = _parse_cooling_rows(tab_key, raw_rows)
+            parsed_rows = _parse_cooling_rows(tab_key, raw_rows, tab_entry.get("header"))
 
             for row_idx, row_data in enumerate(parsed_rows):
                 ctype = row_data.pop("cooling_system_type")
@@ -726,13 +584,15 @@ class BuildingImportCoolingSystemsView(APIView):
                 else:
                     form = CoolingSystemAirConditionerForm(row_data)
 
-                if form.is_valid():
+                missing = web_required_errors(ctype, row_data)
+                if form.is_valid() and not missing:
                     to_save.append((form, ctype))
                 else:
                     all_errors[label] = {
                         field: [str(e) for e in errs]
                         for field, errs in form.errors.items()
                     }
+                    all_errors[label].update(missing)
 
         if all_errors:
             return Response({"success": False, "errors": all_errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -792,14 +652,16 @@ class BuildingImportVentilationSystemsView(APIView):
             for row_idx, row_data in enumerate(parsed_rows):
                 label = f"{tab_entry.get('tab', tab_name)} row {row_idx + 1}"
                 form = VentilationSystemForm(row_data)
+                missing = web_required_errors('ventilation', row_data)
 
-                if form.is_valid():
+                if form.is_valid() and not missing:
                     to_save.append(form)
                 else:
                     all_errors[label] = {
                         field: [str(e) for e in errs]
                         for field, errs in form.errors.items()
                     }
+                    all_errors[label].update(missing)
 
         if all_errors:
             return Response({"success": False, "errors": all_errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -837,8 +699,9 @@ class BuildingImportLightingSystemsView(APIView):
         if err:
             return err
 
-        systems_payload = data.get("systems", [])
-        all_errors = {}
+        systems_payload, all_errors = expand_merged_tabs(
+            'lighting', data.get("systems", []), "6 Lighting")
+        # all_errors starts with the merged sheet's refused rows
         to_save = []
 
         for tab_entry in systems_payload:
@@ -857,16 +720,18 @@ class BuildingImportLightingSystemsView(APIView):
             parsed_rows = _parse_lighting_rows(tab_layout, raw_rows)
 
             for row_idx, row_data in enumerate(parsed_rows):
-                label = f"{tab_entry.get('tab', tab_name)} row {row_idx + 1}"
+                label = tab_entry.get('label') or f"{tab_entry.get('tab', tab_name)} row {row_idx + 1}"
+                missing = web_required_errors('lighting', row_data)
                 form = LightingSystemForm(row_data)
 
-                if form.is_valid():
+                if form.is_valid() and not missing:
                     to_save.append(form)
                 else:
                     all_errors[label] = {
                         field: [str(e) for e in errs]
                         for field, errs in form.errors.items()
                     }
+                    all_errors[label].update(missing)
 
         if all_errors:
             return Response({"success": False, "errors": all_errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -914,6 +779,8 @@ class BuildingImportLiftEscalatorView(APIView):
                     'number_of_lifts':           num_lifts_raw,
                     'lift_regenerative_features': _str(row[1]) or 'no',
                     'vvvf_sleep_mode':            _str(row[2]) or 'no',
+                    # Optional metered figure, as on the web form; blank = BEAT's 7.5 % estimate.
+                    'annual_energy_consumption': _str(row[3]),
                 }
                 break
 
@@ -957,8 +824,9 @@ class BuildingImportHotWaterSystemsView(APIView):
         if err:
             return err
 
-        systems_payload = data.get("systems", [])
-        all_errors = {}
+        systems_payload, all_errors = expand_merged_tabs(
+            'hot_water', data.get("systems", []), "8 Hot water")
+        # all_errors starts with the merged sheet's refused rows
         to_save = []
 
         for tab_entry in systems_payload:
@@ -977,16 +845,18 @@ class BuildingImportHotWaterSystemsView(APIView):
             parsed_rows = _parse_hot_water_rows(hws_type, raw_rows)
 
             for row_idx, row_data in enumerate(parsed_rows):
-                label = f"{tab_entry.get('tab', tab_name)} row {row_idx + 1}"
+                label = tab_entry.get('label') or f"{tab_entry.get('tab', tab_name)} row {row_idx + 1}"
+                missing = web_required_errors('hot_water', row_data)
                 form = HotWaterSystemForm(row_data)
 
-                if form.is_valid():
+                if form.is_valid() and not missing:
                     to_save.append(form)
                 else:
                     all_errors[label] = {
                         field: [str(e) for e in errs]
                         for field, errs in form.errors.items()
                     }
+                    all_errors[label].update(missing)
 
         if all_errors:
             return Response({"success": False, "errors": all_errors}, status=status.HTTP_400_BAD_REQUEST)
@@ -1147,161 +1017,20 @@ class BuildingImportStructuralComponentsView(APIView):
         if not raw_rows:
             return Response({"success": True, "saved_count": 0, "building_uuid": str(building.uuid)})
 
-        cat_map = _get_structural_category_map()
-        errors = {}
-        assemblies_to_create = []
-        current_assembly = None
-
-        for row_idx, raw_row in enumerate(raw_rows):
-            row = list(raw_row) + [None] * 17
-            label = f"row {row_idx + 1}"
-
-            def cell(i):
-                v = row[i]
-                return '' if v is None else str(v).strip()
-
-            title = cell(0)
-            comp_raw = cell(1)
-            tech_raw = cell(2)
-            dim_raw = cell(3)
-            qty_raw = cell(4)
-            unit_raw = cell(5)
-            comment = cell(6)
-            epd_name = cell(8)
-            epd_country = cell(9)
-            epd_qty = cell(10)
-            epd_unit = cell(11)
-
-            # Separator row
-            if comp_raw and not tech_raw and not qty_raw:
-                current_assembly = None
-                continue
-
-            # New assembly row
-            if comp_raw and qty_raw:
-                cat = cat_map.get(comp_raw.lower().strip())
-                if cat is None:
-                    errors[label] = {"building_component": [f"Unknown building component '{comp_raw}'."]}
-                    current_assembly = None
-                    continue
-
-                dim_val = DIMENSION_MAP.get(dim_raw.lower().strip())
-                if not dim_val:
-                    errors[label] = {"dimension": [f"Unknown dimension '{dim_raw}'."]}
-                    current_assembly = None
-                    continue
-
-                try:
-                    asm_qty = float(qty_raw)
-                    if asm_qty <= 0:
-                        raise ValueError
-                except (ValueError, TypeError):
-                    errors[label] = {"quantity": [f"Invalid quantity '{qty_raw}'."]}
-                    current_assembly = None
-                    continue
-
-                asm_unit = STRUCTURAL_UNIT_MAP.get(unit_raw.lower())
-                if not asm_unit:
-                    errors[label] = {"unit": [f"Unknown unit '{unit_raw}'."]}
-                    current_assembly = None
-                    continue
-
-                current_assembly = {
-                    "title": title or comp_raw,
-                    "category": cat,
-                    "technique_name": tech_raw,
-                    "dimension": dim_val,
-                    "quantity": asm_qty,
-                    "unit": asm_unit,
-                    "comment": comment,
-                    "materials": [],
-                }
-                assemblies_to_create.append(current_assembly)
-
-            # Material row
-            if epd_name and epd_qty:
-                if current_assembly is None:
-                    errors[label] = {"epd": ["Material row found without a preceding assembly row."]}
-                    continue
-
-                try:
-                    mat_qty = float(epd_qty)
-                    if mat_qty <= 0:
-                        raise ValueError
-                except (ValueError, TypeError):
-                    errors[label] = {"epd_quantity": [f"Invalid material quantity '{epd_qty}'."]}
-                    continue
-
-                epd, epd_error = _lookup_structural_epd(epd_name, epd_country)
-                if epd_error:
-                    errors[label] = {"epd_name": [epd_error]}
-                    continue
-
-                from pages.views.assembly.epd_dimension_info import get_epd_dimension_info
-                _, expected_unit = get_epd_dimension_info(current_assembly["dimension"], epd.declared_unit)
-
-                current_assembly["materials"].append({
-                    "epd": epd,
-                    "quantity": mat_qty,
-                    "unit": expected_unit,
-                })
-
-        assemblies_to_create = [a for a in assemblies_to_create if a["materials"]]
-
+        # The same parser and writer as the import dialog (AGENTS.md rule 3).
+        # This view used to carry its own copy, which had drifted: no
+        # share-of-mass conversion, no skipped "No insulation" rows, no renamed
+        # techniques, and cross-country EPDs refused instead of warned about.
+        assemblies_to_create, errors, warnings = parse_structural_rows(raw_rows, data.get("header"))
         if errors:
             return Response({"success": False, "errors": errors}, status=status.HTTP_400_BAD_REQUEST)
 
         if not assemblies_to_create:
             return Response({"success": True, "saved_count": 0, "building_uuid": str(building.uuid)})
 
-        from pages.models.assembly import AssemblyTechnique
-
-        saved_count = 0
         with transaction.atomic():
-            for asm_data in assemblies_to_create:
-                classification = None
-                if asm_data["technique_name"]:
-                    try:
-                        technique = AssemblyTechnique.objects.get(
-                            name__iexact=asm_data["technique_name"].strip()
-                        )
-                        classification = AssemblyCategoryTechnique.objects.filter(
-                            category=asm_data["category"],
-                            technique=technique,
-                        ).first()
-                    except AssemblyTechnique.DoesNotExist:
-                        pass
-
-                assembly = Assembly.objects.create(
-                    created_by=request.user,
-                    name=asm_data["title"],
-                    comment=asm_data["comment"],
-                    dimension=asm_data["dimension"],
-                    mode=AssemblyMode.CUSTOM,
-                    is_boq=False,
-                    is_template=False,
-                    public=False,
-                    draft=False,
-                )
-
-                for mat in asm_data["materials"]:
-                    StructuralProduct.objects.create(
-                        epd=mat["epd"],
-                        assembly=assembly,
-                        quantity=mat["quantity"],
-                        input_unit=mat["unit"],
-                        classification=classification,
-                    )
-
-                from pages.models.building import BuildingAssembly
-                BuildingAssembly.objects.create(
-                    building=building,
-                    assembly=assembly,
-                    quantity=asm_data["quantity"],
-                    reporting_life_cycle=50,
-                )
-
-                saved_count += 1
+            saved_count = save_structural_assemblies(assemblies_to_create, request.user, building)
 
         logger.info("API Import structural: %d assembly(ies) saved for building %s by %s", saved_count, building.uuid, request.user)
-        return Response({"success": True, "saved_count": saved_count, "building_uuid": str(building.uuid)})
+        return Response({"success": True, "warnings": warnings, "saved_count": saved_count,
+                         "building_uuid": str(building.uuid)})

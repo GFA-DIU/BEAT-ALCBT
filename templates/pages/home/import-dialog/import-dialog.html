@@ -86,7 +86,7 @@
 
     init() {
       this.currentStep = 0;
-      window.importState = { file: null, workbook: null, tab1: null, tab2: null, tab3: null, coolingSystems: null, ventilationSystems: null, lightingSystems: null, liftEscalator: null, hotWaterSystems: null, energyCarriers: null, structuralComponents: null, building_uuid: null };
+      window.importState = { file: null, workbook: null, tab1: null, tab2: null, tab3: null, coolingSystems: null, ventilationSystems: null, lightingSystems: null, liftEscalator: null, hotWaterSystems: null, energyCarriers: null, structuralComponents: null, boqRows: null, building_uuid: null };
       this._clearError();
       this.render();
     },
@@ -258,6 +258,7 @@
           await this._submitHotWaterSystems();
           await this._submitEnergyCarriers();
           await this._submitStructuralComponents();
+          await this._submitBoq();
           this.currentStep++;
           this.render();
         } catch (err) {
@@ -304,9 +305,17 @@
       const wb = XLSX.read(buffer, { type: 'array' });
       window.importState.workbook = wb;
 
-      // Helper: read a sheet as array-of-arrays, return header row + first data row
-      const readFirstRow = (sheetIndex) => {
-        const sheet = wb.Sheets[wb.SheetNames[sheetIndex]];
+      // Helper: read a sheet as array-of-arrays, return header row + first data row.
+      // Found by name: the template now opens with 'Read me' and 'Start here',
+      // so the building sheets are no longer the first three. Older files have
+      // them first and no such names guaranteed, hence the position fallback.
+      // Sheet names from 22.12.2026 start with a step number ("1 Location",
+      // "4f Cooling - Water chiller"); older files have none. Matching drops it.
+      const bareName = (n) => n.toLowerCase().replace(/\s+/g, ' ').trim().replace(/^\d+[a-z]? /, '');
+      const readFirstRow = (sheetIndex, nameStarts) => {
+        const starts = [].concat(nameStarts);
+        const byName = wb.SheetNames.find(n => starts.some(s => bareName(n).startsWith(s)));
+        const sheet = wb.Sheets[byName || wb.SheetNames[sheetIndex]];
         if (!sheet) return null;
         const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
         if (rows.length < 2) return null;
@@ -320,7 +329,7 @@
       };
 
       // --- Tab 1: Building Name and Location ---
-      const t1 = readFirstRow(0);
+      const t1 = readFirstRow(0, ['building name and location', 'location']);
       if (!t1) throw new Error('Tab 1 (Building Name and Location) appears to be empty.');
       window.importState.tab1 = {
         building_name:  t1.get('building name'),
@@ -333,17 +342,25 @@
       };
 
       // --- Tab 2: Building Details ---
-      const t2 = readFirstRow(1);
+      const t2 = readFirstRow(1, 'building details');
       if (!t2) throw new Error('Tab 2 (Building Details) appears to be empty.');
       window.importState.tab2 = {
+        // Same fields as the web form's Building Details page. Older templates
+        // have one combined 'Building type' column ("Office - Grade A") and one
+        // drawings-and-BoQ question; the server still reads both.
         building_type:           t2.get('building type'),
+        building_subtype:        t2.get('building sub-type'),
+        seismic_zone:            t2.get('seismic'),
         climate_type:            t2.get('climate'),
         assessment_period:       t2.get('assessment period'),
         construction_year:       t2.get('construction year'),
         total_floor_area:        t2.get('total floor area'),
         conditioned_floor_area:  t2.get('conditioned floor area'),
+        floors_above_ground:     t2.get('floors above ground'),
         floors_below_ground:     t2.get('floors below ground'),
+        bill_total_kwh:          t2.get('from bills'),
         has_certification:       t2.get('certification'),
+        has_design_drawings:     t2.get('design drawings'),
         has_boq:                 t2.get('bill of quantities'),
       };
 
@@ -351,6 +368,7 @@
       const COOLING_TAB_KEYS = {
         'cooling system - window ac': 'window ac',
         'cooling system - split ac':  'split ac',
+        'cooling system - cassette ac': 'cassette ac',
         'cooling system - vrf':       'vrf',
         'cooling system - packagedductab': 'packagedductab',
         'chiller system - water cooled':   'water cooled',
@@ -360,6 +378,10 @@
       for (let si = 0; si < wb.SheetNames.length; si++) {
         const sheetName = wb.SheetNames[si];
         const nameLower = sheetName.toLowerCase();
+        // A ventilation sheet is never a cooling sheet. Older templates carry a
+        // "Ventilation - Cassette AC" sheet, and the fragment 'cassette ac'
+        // below would otherwise claim it for the cooling cassette.
+        if (nameLower.includes('ventil')) continue;
         // Find matching key (partial match to handle trimmed sheet names)
         let matchedKey = null;
         for (const [fragment, tabKey] of Object.entries(COOLING_TAB_KEYS)) {
@@ -372,6 +394,7 @@
         if (!matchedKey) {
           if (nameLower.includes('window')) matchedKey = 'window ac';
           else if (nameLower.includes('split')) matchedKey = 'split ac';
+          else if (nameLower.includes('cassette')) matchedKey = 'cassette ac';
           else if (nameLower.includes('vrf') || nameLower.includes('variable')) matchedKey = 'vrf';
           else if (nameLower.includes('packaged') || nameLower.includes('ductab')) matchedKey = 'packagedductab';
           else if (nameLower.includes('water cooled') || (nameLower.includes('water') && nameLower.includes('chiller'))) matchedKey = 'water cooled';
@@ -404,7 +427,9 @@
         );
 
         if (dataRows.length > 0) {
-          coolingPayload.push({ tab: matchedKey, rows: dataRows });
+          // The header lets the server tell the current VRF / chiller layout
+          // (no "Type of cooling system" column) from files saved earlier.
+          coolingPayload.push({ tab: matchedKey, rows: dataRows, header: sheetRows[0] || [] });
         }
       }
       window.importState.coolingSystems = coolingPayload;
@@ -421,6 +446,9 @@
       for (let si = 0; si < wb.SheetNames.length; si++) {
         const sheetName = wb.SheetNames[si];
         const nameLower = sheetName.toLowerCase().replace(/\s+/g, '');
+        // "Cooling System - Cassette AC" is cooling equipment with refrigerant;
+        // only a ventilation sheet may land on the ventilation cassette type.
+        if (nameLower.includes('cooling') || nameLower.includes('chiller')) continue;
         let matchedKey = null;
         if (nameLower.includes('ahu') || nameLower.includes('airhandl'))        matchedKey = 'ahu';
         else if (nameLower.includes('fcu') || nameLower.includes('fancoil'))    matchedKey = 'fcu';
@@ -465,6 +493,10 @@
           else if (nameLower.includes('incandescent')) lightingKey = 'incandescent';
           else if (nameLower.includes('hid') || nameLower.includes('metalhalide') || nameLower.includes('sodium')) lightingKey = 'hid';
           else if (nameLower.includes('led'))         lightingKey = 'led';
+          // One sheet for every lighting type, with a type column (template
+          // from 22.12.2026). The server splits its rows by that type.
+          // "Lighting System" and, from 22.12.2026, "6 Lighting".
+          else                                         lightingKey = 'all';
         }
         if (!lightingKey) continue;
 
@@ -510,6 +542,9 @@
           if (nameLower.includes('heatpump') || nameLower.includes('heat pump') || nameLower.includes('heatpu')) hwKey = 'heat-pump';
           else if (nameLower.includes('boiler'))                                                                   hwKey = 'boiler';
           else if (nameLower.includes('waterheater') || nameLower.includes('water heater') || nameLower.includes('waterhe')) hwKey = 'water-heater';
+          // One sheet for every hot water type (template from 22.12.2026).
+          // "Hot water System" and, from 22.12.2026, "8 Hot water".
+          else                                                                                                 hwKey = 'all';
         }
         if (!hwKey) continue;
 
@@ -554,21 +589,40 @@
         if (nameLower.includes('structural') && nameLower.includes('comp')) {
           const ws = wb.Sheets[wb.SheetNames[si]];
           const sheetRows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: null });
-          // Skip first 2 header rows; keep all subsequent rows (even sparse ones)
+          // Skip first 2 header rows; keep every row with anything in it. The
+          // server knows the columns: the template from 22.12.2026 has a
+          // Building Part column before the component, so a fixed column test
+          // here would drop its material rows. The header goes with the rows.
           structuralRows = sheetRows.slice(2).map(row =>
             row.map(c => (c === null || c === undefined) ? null : String(c).trim())
-          ).filter(row =>
-            // Keep rows that have at least a Building Component (col 1) OR an EPD name (col 8)
-            (row.length > 1 && row[1] !== null && row[1] !== '') ||
-            (row.length > 8 && row[8] !== null && row[8] !== '')
-          );
+          ).filter(row => row.some(c => c !== null && c !== ''));
+          window.importState.structuralHeader = sheetRows[0] || [];
           break;
         }
       }
       window.importState.structuralComponents = structuralRows || [];
 
+      // --- Bill of Quantities (BoQ) tab ---
+      // One header row, then one material per row. Sent as-is; the server
+      // groups the rows and refuses the whole sheet if any row is wrong.
+      let boqRows = null;
+      for (let si = 0; si < wb.SheetNames.length; si++) {
+        const nameLower = wb.SheetNames[si].toLowerCase().replace(/\s+/g, '');
+        // "Bill of Quantities (BoQ)", and from 22.12.2026 "10b Structural - BoQ".
+        if (nameLower.includes('billofquantities') || nameLower.includes('boq')) {
+          const ws = wb.Sheets[wb.SheetNames[si]];
+          const sheetRows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: null });
+          boqRows = sheetRows.slice(1).map(row =>
+            row.map(c => (c === null || c === undefined) ? null : String(c).trim())
+          ).filter(row => row.some(c => c !== null && c !== ''));
+          window.importState.boqHeader = sheetRows[0] || [];
+          break;
+        }
+      }
+      window.importState.boqRows = boqRows || [];
+
       // --- Tab 3: Operational Schedule and Temperature ---
-      const t3 = readFirstRow(2);
+      const t3 = readFirstRow(2, ['operational schedule', 'schedule']);
       if (t3) {
         // For Tab 3, use indexed column positions based on known template column order:
         // 0: residents, 1: hours/day, 2: days/week, 3: weeks/year,
@@ -626,14 +680,28 @@
 
       const t2 = window.importState.tab2 || {};
       formData.append('building_type',          t2.building_type || '');
+      formData.append('building_subtype',       t2.building_subtype || '');
+      formData.append('seismic_zone',           t2.seismic_zone || '');
       formData.append('climate_type',           t2.climate_type || '');
       formData.append('assessment_period',      t2.assessment_period || '');
       formData.append('total_floor_area',       t2.total_floor_area || '');
       formData.append('conditioned_floor_area', t2.conditioned_floor_area || '');
       formData.append('construction_year',      t2.construction_year || '');
+      formData.append('floors_above_ground',    t2.floors_above_ground || '');
       formData.append('floors_below_ground',    t2.floors_below_ground || '');
+      formData.append('bill_total_kwh',         t2.bill_total_kwh || '');
       formData.append('has_certification',      t2.has_certification || 'No');
+      formData.append('has_design_drawings',    t2.has_design_drawings || 'No');
       formData.append('has_boq',               t2.has_boq || 'No');
+
+      // Design drawing files, if any. Optional, as on the web form: "Yes"
+      // without files is saved as available, upload pending.
+      const drawingInput = document.getElementById('import-drawing-files');
+      if (drawingInput && drawingInput.files.length > 0) {
+        for (const f of drawingInput.files) {
+          formData.append('design_drawing_files', f);
+        }
+      }
 
       // Attach certification file if user uploaded one
       const certInput = document.getElementById('import-cert-file');
@@ -915,7 +983,8 @@
       const resp = await fetch('/import-dialog/import/structural-components/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
-        body: JSON.stringify({ building_uuid: window.importState.building_uuid, rows }),
+        body: JSON.stringify({ building_uuid: window.importState.building_uuid, rows,
+                               header: window.importState.structuralHeader || [] }),
       });
 
       const result = await resp.json();
@@ -930,6 +999,36 @@
           })
           .join('\n\n');
         throw new Error(messages || 'Validation failed for structural components.');
+      }
+    },
+
+    async _submitBoq() {
+      if (!window.importState.building_uuid) {
+        throw new Error('Building UUID missing — Tab 1 must be submitted first.');
+      }
+      const rows = window.importState.boqRows;
+      if (!rows || rows.length === 0) return;
+
+      const csrfToken = this._getCsrfToken();
+      const resp = await fetch('/import-dialog/import/boq/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
+        body: JSON.stringify({ building_uuid: window.importState.building_uuid, rows,
+                               header: window.importState.boqHeader || [] }),
+      });
+
+      const result = await resp.json();
+      if (!result.success) {
+        const messages = Object.entries(result.errors || {})
+          .map(([location, fieldErrors]) => {
+            if (typeof fieldErrors === 'string') return `${location}: ${fieldErrors}`;
+            const fieldMsgs = Object.entries(fieldErrors)
+              .map(([f, errs]) => `  ${f}: ${Array.isArray(errs) ? errs.join(', ') : errs}`)
+              .join('\n');
+            return `${location}:\n${fieldMsgs}`;
+          })
+          .join('\n\n');
+        throw new Error(messages || 'Validation failed for the Bill of Quantities sheet.');
       }
     },
 

@@ -1,3 +1,6 @@
+from decimal import Decimal
+
+from django.core.validators import MinValueValidator
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 
@@ -148,7 +151,18 @@ class LightingSystem(models.Model):
     # New entries store a LightingSpaceType.code.
     room_type = models.CharField(max_length=50, verbose_name=_("Room Type"))
 
-    area_of_room = models.PositiveIntegerField(verbose_name=_("Area of Room (m²)"))
+    # A decimal, not a whole number. Room areas come off drawings as 121.5 or
+    # 20.25 m2, and the add-building form already took step="0.01" - so it
+    # let people type 121.5 and then refused it on save with "Enter a whole
+    # number", and the Excel import refused the same rows (Africus review,
+    # 11.11.2026, item 1.2). Area only feeds the lighting power density
+    # benchmark (W/m2); it does not enter the energy or carbon figure.
+    area_of_room = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0"))],
+        verbose_name=_("Area of Room (m²)"),
+    )
 
     lighting_bulb_type = models.CharField(
         max_length=50,

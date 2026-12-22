@@ -73,6 +73,32 @@ class LightingSystemForm(forms.ModelForm):
 
         return False
 
+    def clean_room_type(self):
+        """A room type must be one BEAT knows.
+
+        `room_type` is a free CharField holding a LightingSpaceType code, so
+        before this check any text saved. The room type picks the national
+        lighting power density benchmark, and a code that is not in the table
+        has none - the building would simply drop out of the comparison.
+
+        The Excel import passes an unrecognised room name through unchanged so
+        that it lands here and is refused by name, instead of the old
+        "room_type: This field is required" that left people guessing which
+        cell was wrong (Africus review, 11.11.2026, item 1.2).
+        """
+        from pages.models.building_operation.lighting import LightingSpaceType
+
+        value = (self.cleaned_data.get('room_type') or '').strip()
+        if not value:
+            raise forms.ValidationError(_('Choose a room type.'))
+        if LightingSpaceType.objects.filter(code=value).exists():
+            return value
+        raise forms.ValidationError(
+            _("'%(name)s' is not one of BEAT's room types. Choose a room type "
+              "from the dropdown in the template, for example 'Classroom' or "
+              "'Corridor / Lobby'.") % {'name': value}
+        )
+
     def clean_number_of_stars(self):
         value = self.cleaned_data.get('number_of_stars')
         if value is None or value == '':

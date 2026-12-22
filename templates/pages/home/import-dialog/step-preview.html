@@ -43,41 +43,43 @@
   <!-- System tabs — injected by JS -->
   <div id="preview-systems-container" class="space-y-3 shrink-0"></div>
 
-  <!-- Certification file upload — shown when has_certification = Yes -->
+  <!-- File uploads, shown for each question answered Yes in the template.
+       All optional, as on the web form: skip one and BEAT saves the document
+       as available, upload pending; add it later under Building Details. -->
   <div id="cert-upload-section" class="hidden flex-col gap-2 shrink-0">
     <p class="label-small text-[var(--text--strong-950)]">
-      {% translate "Certification file" %}
-      <span class="text-[var(--state--error--base)] ml-0.5">*</span>
+      {% translate "Certification file" %} <span class="text-[var(--text--sub-600)]">({% translate "optional" %})</span>
     </p>
     <p class="paragraph-x-small text-[var(--text--sub-600)]">
-      {% translate "Your template indicates this building has a certification. Please upload the certificate." %}
-      {% translate "Accepted: JPG, PNG, GIF, WEBP, PDF — max 20 MB." %}
+      {% translate "Your template says the green building certification is completed. Upload the certificate now, or later under Building Details." %}
+      {% translate "Accepted: JPG, PNG, GIF, WEBP, PDF, max 20 MB." %}
     </p>
-    <input
-      type="file"
-      id="import-cert-file"
-      accept=".jpg,.jpeg,.png,.gif,.webp,.pdf"
-      class="file-input file-input-bordered file-input-sm w-full max-w-sm"
-    />
+    <input type="file" id="import-cert-file" accept=".jpg,.jpeg,.png,.gif,.webp,.pdf"
+           class="file-input file-input-bordered file-input-sm w-full max-w-sm" />
   </div>
 
-  <!-- BoQ files upload — shown when has_boq = Yes -->
-  <div id="boq-upload-section" class="hidden flex-col gap-2 shrink-0">
+  <div id="drawing-upload-section" class="hidden flex-col gap-2 shrink-0">
     <p class="label-small text-[var(--text--strong-950)]">
-      {% translate "Bill of Quantities & design drawings" %}
-      <span class="text-[var(--state--error--base)] ml-0.5">*</span>
+      {% translate "Design drawings" %} <span class="text-[var(--text--sub-600)]">({% translate "optional" %})</span>
     </p>
     <p class="paragraph-x-small text-[var(--text--sub-600)]">
-      {% translate "Your template indicates this building has BoQ / design drawing files. Please upload one or more files." %}
-      {% translate "Accepted: JPG, PNG, GIF, WEBP, PDF — max 20 MB each." %}
+      {% translate "Your template says design drawings are available. Upload them now, or later under Building Details." %}
+      {% translate "Accepted: JPG, PNG, GIF, WEBP, PDF, max 20 MB each." %}
     </p>
-    <input
-      type="file"
-      id="import-boq-files"
-      accept=".jpg,.jpeg,.png,.gif,.webp,.pdf"
-      multiple
-      class="file-input file-input-bordered file-input-sm w-full max-w-sm"
-    />
+    <input type="file" id="import-drawing-files" accept=".jpg,.jpeg,.png,.gif,.webp,.pdf" multiple
+           class="file-input file-input-bordered file-input-sm w-full max-w-sm" />
+  </div>
+
+  <div id="boq-upload-section" class="hidden flex-col gap-2 shrink-0">
+    <p class="label-small text-[var(--text--strong-950)]">
+      {% translate "Bill of Quantities" %} <span class="text-[var(--text--sub-600)]">({% translate "optional" %})</span>
+    </p>
+    <p class="paragraph-x-small text-[var(--text--sub-600)]">
+      {% translate "Your template says a Bill of Quantities is available. Upload it now, or later under Building Details." %}
+      {% translate "Accepted: JPG, PNG, GIF, WEBP, PDF, max 20 MB each." %}
+    </p>
+    <input type="file" id="import-boq-files" accept=".jpg,.jpeg,.png,.gif,.webp,.pdf" multiple
+           class="file-input file-input-bordered file-input-sm w-full max-w-sm" />
   </div>
 </div>
 
@@ -119,14 +121,19 @@
 
     renderTable('preview-tab2', [
       ["{% translate 'Building type' %}",             t2.building_type],
+      ["{% translate 'Building sub-type' %}",         t2.building_subtype],
+      ["{% translate 'Seismic zone / risk level' %}", t2.seismic_zone],
       ["{% translate 'Climate type' %}",              t2.climate_type],
       ["{% translate 'Assessment period (years)' %}", t2.assessment_period],
+      ["{% translate 'Construction year' %}",         t2.construction_year],
       ["{% translate 'Total floor area (m²)' %}",     t2.total_floor_area],
       ["{% translate 'Conditioned floor area (m²)' %}", t2.conditioned_floor_area],
-      ["{% translate 'Construction year' %}",         t2.construction_year],
+      ["{% translate 'Floors above ground' %}",       t2.floors_above_ground],
       ["{% translate 'Floors below ground' %}",       t2.floors_below_ground],
-      ["{% translate 'Has certification' %}",         t2.has_certification],
-      ["{% translate 'Has BoQ / design drawings' %}", t2.has_boq],
+      ["{% translate 'Total annual energy from bills (kWh/yr)' %}", t2.bill_total_kwh],
+      ["{% translate 'Green building certification completed' %}", t2.has_certification],
+      ["{% translate 'Design drawings available' %}", t2.has_design_drawings],
+      ["{% translate 'Bill of Quantities (BoQ) available' %}", t2.has_boq],
     ]);
 
     renderTable('preview-tab3', [
@@ -186,15 +193,24 @@
 
     function structuralRowsToTableHtml(rows) {
       const headers = [
-        "{% translate 'Component' %}", "{% translate 'Technique' %}", "{% translate 'Dimension' %}",
+        "{% translate 'Building Part' %}", "{% translate 'Component' %}", "{% translate 'Technique' %}", "{% translate 'Dimension' %}",
         "{% translate 'Qty' %}", "{% translate 'Unit' %}", "{% translate 'EPD Name' %}",
-        "{% translate 'Country' %}", "{% translate 'EPD Qty' %}", "{% translate 'EPD Unit' %}"
+        "{% translate 'Country' %}", "{% translate 'EPD Qty' %}", "{% translate 'EPD Unit' %}",
+        "{% translate 'Sourcing' %}", "{% translate 'Waste %' %}"
       ];
+      // The template from 22.12.2026 has Building Part in column 1, which
+      // moves every later column one to the right; older files have none.
+      const head = (window.importState.structuralHeader || []).map(h => String(h || '').trim().toLowerCase());
+      const withPart = (head[1] || '').startsWith('building part');
+      const k = withPart ? 1 : 0;
       const thead = `<thead class="bg-[var(--bg--weak-50)]"><tr>${headers.map(h => `<th class="px-4 py-2 text-left font-normal paragraph-x-small text-[var(--text--sub-600)]">${h}</th>`).join('')}</tr></thead>`;
       const tbody = rows.map(row => {
         const c = (i) => { const v = row[i]; return (v !== null && v !== undefined && v !== '') ? v : '—'; };
-        // cols: 1=component, 2=technique, 3=dimension, 4=qty, 5=unit, 8=epd name, 9=country, 10=epd qty, 11=epd unit
-        const cells = [c(1), c(2), c(3), c(4), c(5), c(8), c(9), c(10), c(11)]
+        // older cols: 1=component, 2=technique, 3=dimension, 4=qty, 5=unit, 8=epd name,
+        // 9=country, 10=epd qty, 11=epd unit; the newer layout adds k=1 to each.
+        const part = withPart ? c(1) : '—';
+        const extra = withPart ? [c(13), c(14)] : ['—', '—'];
+        const cells = [part, c(1 + k), c(2 + k), c(3 + k), c(4 + k), c(5 + k), c(8 + k), c(9 + k), c(10 + k), c(11 + k), ...extra]
           .map(v => `<td class="px-4 py-2 text-[var(--text--sub-600)]">${v}</td>`).join('');
         return `<tr class="border-b border-[var(--stroke--soft-200)] last:border-0">${cells}</tr>`;
       }).join('');
@@ -202,7 +218,7 @@
     }
 
     const COOLING_LABELS = {
-      'window ac': "{% translate 'Cooling — Window AC' %}", 'split ac': "{% translate 'Cooling — Split AC' %}", 'vrf': "{% translate 'Cooling — VRF' %}",
+      'window ac': "{% translate 'Cooling — Window AC' %}", 'split ac': "{% translate 'Cooling — Split AC' %}", 'cassette ac': "{% translate 'Cooling — Cassette AC' %}", 'vrf': "{% translate 'Cooling — VRF' %}",
       'packagedductab': "{% translate 'Cooling — Packaged / Ducted' %}", 'water cooled': "{% translate 'Cooling — Water-cooled Chiller' %}", 'air cooled': "{% translate 'Cooling — Air-cooled Chiller' %}",
     };
     const VENT_LABELS = {
@@ -210,11 +226,11 @@
       'doas': "{% translate 'Ventilation — DOAS' %}", 'ceilingex': "{% translate 'Ventilation — Ceiling / Exhaust Fan' %}",
     };
     const LIGHTING_LABELS = {
-      'led': "{% translate 'Lighting — LED' %}", 'fluorescent': "{% translate 'Lighting — Fluorescent' %}", 'cfl': "{% translate 'Lighting — CFL' %}",
+      'all': "{% translate 'Lighting System' %}", 'led': "{% translate 'Lighting — LED' %}", 'fluorescent': "{% translate 'Lighting — Fluorescent' %}", 'cfl': "{% translate 'Lighting — CFL' %}",
       'incandescent': "{% translate 'Lighting — Incandescent' %}", 'hid': "{% translate 'Lighting — HID' %}",
     };
     const HWS_LABELS = {
-      'heat-pump': "{% translate 'Hot Water — Heat Pump' %}", 'boiler': "{% translate 'Hot Water — Boiler' %}", 'water-heater': "{% translate 'Hot Water — Water Heater' %}",
+      'all': "{% translate 'Hot water System' %}", 'heat-pump': "{% translate 'Hot Water — Heat Pump' %}", 'boiler': "{% translate 'Hot Water — Boiler' %}", 'water-heater': "{% translate 'Hot Water — Water Heater' %}",
     };
 
     function renderSystemTabs(systems, labelMap) {
@@ -249,6 +265,12 @@
       container.appendChild(makeCollapsible(i18n.structuralComps, sc.length, structuralRowsToTableHtml(sc), true));
     }
 
+    // Bill of Quantities (flat array, one material per row)
+    const boq = state.boqRows || [];
+    if (boq.length > 0) {
+      container.appendChild(makeCollapsible("{% translate 'Bill of Quantities' %}", boq.length, rowsToTableHtml(boq)));
+    }
+
     if (window.IconComponent) window.IconComponent.initialize();
 
     // Show file upload sections based on template flags
@@ -265,6 +287,13 @@
     if (hasBoq && boqSection) {
       boqSection.classList.remove('hidden');
       boqSection.classList.add('flex');
+    }
+
+    const hasDrawings = (t2.has_design_drawings || '').toLowerCase() === 'yes';
+    const drawingSection = document.getElementById('drawing-upload-section');
+    if (hasDrawings && drawingSection) {
+      drawingSection.classList.remove('hidden');
+      drawingSection.classList.add('flex');
     }
   })();
 </script>

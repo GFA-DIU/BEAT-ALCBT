@@ -100,12 +100,19 @@ def indonesia(db):
 
 @pytest.fixture
 def jakarta(db, indonesia):
-    """Create Jakarta city for Indonesia."""
-    from cities_light.models import City
+    """Create Jakarta city, in the region Jakarta, for Indonesia.
+
+    The region matters since 22.12.2026: the import requires one, as the web
+    form does, and looks the city up within it.
+    """
+    from cities_light.models import City, Region
+    region = Region.objects.get_or_create(
+        name="Jakarta", country=indonesia, defaults={"slug": "jakarta-region"},
+    )[0]
     return City.objects.get_or_create(
         name="Jakarta",
         country=indonesia,
-        defaults={"slug": "jakarta"},
+        defaults={"slug": "jakarta", "region": region},
     )[0]
 
 
@@ -233,6 +240,7 @@ class TestImportBuildingNameLocation:
             "building_name": "My Tower",
             "address": "123 Main St",
             "country": "Indonesia",
+            "region": "Jakarta",
             "city": "Jakarta",
             "longitude": "106.8456",
             "latitude": "-6.2088",
@@ -253,6 +261,7 @@ class TestImportBuildingNameLocation:
             "building_name": "Updated Name",
             "address": "123 Main St",
             "country": "Indonesia",
+            "region": "Jakarta",
             "city": "Jakarta",
         }
         resp = _post_json(client, "import_building_name_location", payload)
@@ -287,6 +296,7 @@ class TestImportBuildingNameLocation:
             "building_name": "No Coords",
             "address": "456 Side St",
             "country": "Indonesia",
+            "region": "Jakarta",
             "city": "Jakarta",
         }
         resp = _post_json(client, "import_building_name_location", payload)

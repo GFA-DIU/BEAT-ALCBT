@@ -86,6 +86,6 @@ def test_cross_country_is_a_warning_not_an_error_for_the_caller():
     file instead of importing it with a note."""
     import inspect
     from pages.views.building import import_building as ib
-    src = inspect.getsource(ib.import_structural_components)
+    src = inspect.getsource(ib.parse_structural_rows)
     assert "cross_country = epd_error is CROSS_COUNTRY" in src
     assert "if epd_error and not cross_country:" in src
