@@ -1565,3 +1565,28 @@ def test_every_header_has_room_to_show_in_full(catalogue, rooms):
             width = ws.column_dimensions[cell.column_letter].width
             needed = math.ceil(len(str(cell.value)) * 1.15 / width)
             assert ws.row_dimensions[row].height >= 15 * needed, (name, cell.value)
+
+
+def test_every_sheet_opens_at_the_top_left_with_its_header_frozen(catalogue, rooms):
+    """The base file saved Building details scrolled to row 6. With a frozen
+    header that saved spot became the frozen area, so the headers vanished."""
+    from pages.import_template import SHEET_NAMES
+    wb = _built_workbook()
+    for name in SHEET_NAMES.values():
+        view = wb[name].sheet_view
+        assert view.topLeftCell in (None, "A1"), (name, view.topLeftCell)
+        assert view.pane.topLeftCell == ("A3" if name.startswith("10a") else "A2"), name
+
+
+def test_a_building_type_outside_the_countrys_list_turns_red(catalogue, rooms):
+    """India has its own building types. Excel keeps a picked type when the
+    country changes, so the type and sub-type cells flag a mismatch, using
+    the same list as their dropdown."""
+    wb = _built_workbook()
+    ws = wb["2 Building details"]
+    dvs = {str(d.sqref): d.formula1 for d in ws.data_validations.dataValidation}
+    for cell in ("B2", "C2"):
+        rules = [r for rng in ws.conditional_formatting if str(rng.sqref) == cell for r in rng.rules]
+        assert len(rules) == 1, cell
+        assert dvs[cell] in rules[0].formula[0]
+        assert rules[0].dxf.fill.bgColor.rgb.endswith("FFC7CE")   # Excel reads bgColor

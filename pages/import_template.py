@@ -66,7 +66,7 @@ DETAILS_SHEET = "Building Details"
 DETAILS_COLUMNS = [
     ("Building name or Code (for your reference, not imported)",
      "BEAT takes the name from the first sheet."),
-    ("Building type", "Pick the country on the first sheet first: the list follows it."),
+    ("Building type", "Pick the country on the first sheet first: the list follows it. India has its own types; the other countries share one list. Turns red if it does not match the country."),
     ("Building sub-type", "Pick the building type first: the list follows it."),
     ("Seismic Zone / Risk Level (Optional)",
      "India: Zone II to Zone V. Other countries: Low, Moderate, High, Very High."),
@@ -755,6 +755,32 @@ def _tidy_headers(wb):
                     cell.value = " ".join(cell.value.split())
 
 
+def _flag_type_not_in_country(wb):
+    """Turn Building type / sub-type red when it is not in the country's list.
+
+    India has its own building types; the other ALCBT countries share one list
+    (building_type_choices). Excel does not clear a picked type when the
+    country on sheet 1 changes, so 'Office' can stay next to India, which has
+    no 'Office'. The import refuses that; this shows it before the upload.
+    The check reuses each cell's own dropdown formula, so the two cannot
+    disagree.
+    """
+    from openpyxl.formatting.rule import FormulaRule
+    ws = wb[SHEET_NAMES["Building Details"]]
+    # Conditional formats take a solid fill's colour from bgColor, not fgColor.
+    red_fill = PatternFill("solid", fgColor="FFC7CE", bgColor="FFC7CE")
+    red_font = Font(color="9C0006")
+    for header in ("building type", "building sub-type"):
+        col = _find_col(ws, header)
+        cell = f"{get_column_letter(col)}2"
+        dv = next(d for d in ws.data_validations.dataValidation
+                  if cell in str(d.sqref).split())
+        rule = FormulaRule(
+            formula=[f'AND(${cell}<>"",ISERROR(MATCH(${cell},{dv.formula1},0)))'],
+            fill=red_fill, font=red_font)
+        ws.conditional_formatting.add(cell, rule)
+
+
 def _reset_tab_bar(wb):
     """Open on Read me with the tab bar at the start, one tab selected.
 
@@ -787,7 +813,20 @@ def _freeze_headers(wb):
             continue
         ws = wb[new]
         header_row = 2 if old == "Structural Components - By Comp" else 1
-        ws.freeze_panes = "A3" if header_row == 2 else "A2"
+        first_data = "A3" if header_row == 2 else "A2"
+        # The base file saved some sheets scrolled away from A1 (Building
+        # details at row 6, Location at column B). With a frozen header that
+        # saved position becomes the frozen area itself, so the frozen rows
+        # showed empty row 6 and the real headers could not be scrolled back.
+        view = ws.sheet_view
+        view.topLeftCell = None
+        view.pane = None
+        from openpyxl.worksheet.views import Selection
+        view.selection = [Selection()]   # openpyxl's freeze needs one entry
+        ws.freeze_panes = first_data
+        for sel in view.selection:
+            sel.activeCell = first_data
+            sel.sqref = first_data
         lines = 1
         for cell in ws[header_row]:
             if not cell.value:
@@ -1598,6 +1637,7 @@ def build_import_template():
         _colour_headers(ws)
 
     _rename_sheets(wb)
+    _flag_type_not_in_country(wb)
     _tidy_headers(wb)
     _freeze_headers(wb)
     _readme(wb, cat)
