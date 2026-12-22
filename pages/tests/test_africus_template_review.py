@@ -1549,3 +1549,19 @@ def test_the_workbook_opens_on_read_me_with_the_tab_bar_at_the_start(catalogue, 
     assert view.firstSheet == 0 and view.activeTab == 0
     assert wb.active.title == "Read me"
     assert [ws.title for ws in wb.worksheets if ws.sheet_view.tabSelected] == ["Read me"]
+
+
+def test_every_header_has_room_to_show_in_full(catalogue, rooms):
+    """Headers wrap; a one-line header row hid everything after the first words."""
+    import math
+    from pages.import_template import SHEET_NAMES
+    wb = _built_workbook()
+    for name in SHEET_NAMES.values():
+        ws = wb[name]
+        row = 2 if name.startswith("10a") else 1
+        for cell in ws[row]:
+            if not cell.value:
+                continue
+            width = ws.column_dimensions[cell.column_letter].width
+            needed = math.ceil(len(str(cell.value)) * 1.15 / width)
+            assert ws.row_dimensions[row].height >= 15 * needed, (name, cell.value)

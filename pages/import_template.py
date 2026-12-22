@@ -774,10 +774,32 @@ def _reset_tab_bar(wb):
 
 
 def _freeze_headers(wb):
-    """Keep the header row in view when scrolling, on every sheet."""
+    """Keep the header row in view when scrolling, on every sheet, and tall
+    enough to show every header in full.
+
+    The headers wrap, but most header rows had a fixed height of one line
+    (15.75 pt), so a long header showed only its first words: the rest of
+    "Total annual energy consumption from bills (kWh/yr)" was simply hidden.
+    """
+    import math
     for old, new in SHEET_NAMES.items():
-        if new in wb.sheetnames:
-            wb[new].freeze_panes = "A3" if old == "Structural Components - By Comp" else "A2"
+        if new not in wb.sheetnames:
+            continue
+        ws = wb[new]
+        header_row = 2 if old == "Structural Components - By Comp" else 1
+        ws.freeze_panes = "A3" if header_row == 2 else "A2"
+        lines = 1
+        for cell in ws[header_row]:
+            if not cell.value:
+                continue
+            width = ws.column_dimensions[cell.column_letter].width or 8.43
+            if width < 18:                       # too narrow to read a header
+                width = 18
+                ws.column_dimensions[cell.column_letter].width = width
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+            # ~1 character per width unit at 11 pt; a little slack for bold.
+            lines = max(lines, math.ceil(len(str(cell.value)) * 1.15 / width))
+        ws.row_dimensions[header_row].height = min(15 * lines + 4, 150)
 
 
 def _link(cell, title):
