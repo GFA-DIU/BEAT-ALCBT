@@ -82,3 +82,8 @@ beat_backup_*.dump
 # ignored but its base64 twin was not, and it is created fresh on every release.
 dump.b64
 .last_backup_name
+
+# Third-party EPD datasets (keep out of public open-source repo per ECO Platform T&Cs)
+pages/data/ECO_Platform_Global_EPDs.csv
+pages/data/environdec_epds.csv
+docs/ALL EPDs.xlsx
